@@ -11,7 +11,7 @@ import {
   SOUL_NUDGE_COOLDOWN_MS,
   readSoul,
   renderSoul,
-  soulNudgeText,
+  soulReminderText,
   soulOverview,
   soulRemainView,
   soulVersion,
@@ -124,40 +124,37 @@ test('soul memory: no content/append returns the occupancy overview', () => {
   })
 })
 
-test('24h nudge: fires once on an empty page, then stays quiet for the cooldown', () => {
+test('24h reminder: due only after cooldown, and only once per turn/hour', () => {
   withDb((db) => {
     const t0 = 1_700_000_000_000
-    const first = soulNudgeText(db, t0)
-    assert.match(first, /这一页还空着/)
-    assert.equal(soulNudgeText(db, t0 + 60_000), '')
-    assert.equal(soulNudgeText(db, t0 + SOUL_NUDGE_COOLDOWN_MS - 1), '')
-    const again = soulNudgeText(db, t0 + SOUL_NUDGE_COOLDOWN_MS)
-    assert.match(again, /这一页还空着/)
+    assert.match(soulReminderText(db, t0), /^〔记忆提醒〕/)
+    assert.equal(soulReminderText(db, t0 + 60_000), '')
+    assert.equal(soulReminderText(db, t0 + SOUL_NUDGE_COOLDOWN_MS - 1), '')
+    const again = soulReminderText(db, t0 + SOUL_NUDGE_COOLDOWN_MS)
+    assert.match(again, /^〔记忆提醒〕/)
   })
 })
 
-test('24h nudge: writing the page resets the cooldown', () => {
+test('24h reminder: writing the page clears the reminder and resets its clock', () => {
   withDb((db) => {
-    const t0 = 1_700_000_000_000
-    soulNudgeText(db, t0)
-    assert.equal(soulNudgeText(db, t0 + 60_000), '')
-    const writtenAt = t0 + 2 * 60 * 60 * 1000
-    db.prepare("INSERT OR REPLACE INTO soul_memory(section, text, updated_at) VALUES('self', '我是爱慕织姬。', ?)").run(writtenAt)
-    assert.equal(soulNudgeText(db, writtenAt + 60_000), '')
-    const due = soulNudgeText(db, writtenAt + SOUL_NUDGE_COOLDOWN_MS)
-    assert.match(due, /距离上次写这一页/)
-    assert.equal(soulNudgeText(db, writtenAt + SOUL_NUDGE_COOLDOWN_MS + 1000), '')
+    const now = Date.now()
+    assert.match(soulReminderText(db, now), /^〔记忆提醒〕/)
+    soulRemainView(db, { section: 'self', content: '我是爱慕织姬。' })
+    assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'soul:nudgeAt'").get(), undefined)
+    assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'soul:nudgeShownFor'").get(), undefined)
+    assert.equal(soulReminderText(db, now + 60_000), '')
+    assert.equal(soulReminderText(db, now + SOUL_NUDGE_COOLDOWN_MS - 1), '')
   })
 })
 
-test('24h nudge: when soul_memory table cannot be read the section stays empty', () => {
+test('24h reminder: read failure stays quiet', () => {
   const broken = {
     prepare() { throw new Error('db gone') },
   }
-  assert.equal(soulNudgeText(broken, 1_700_000_000_000), '')
+  assert.equal(soulReminderText(broken, 1_700_000_000_000), '')
 })
 
-test('system prompt sections are registered at order 200/210 and the page is stable between assemblies', () => {
+test('system prompt sections contain only soul-memory at order 200', () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-mem-soul-prompt-'))
   const sections = []
   const ctx = {
@@ -168,12 +165,70 @@ test('system prompt sections are registered at order 200/210 and the page is sta
   }
   const dispose = apply(ctx, { sessionsRoot: join(root, 'sessions'), dbPath: join(root, 'index.sqlite') })
   try {
-    assert.equal(sections.length, 2)
+    assert.equal(sections.length, 1)
     assert.equal(sections[0].name, 'soul-memory')
     assert.equal(sections[0].order, 200)
-    assert.equal(sections[1].name, 'soul-nudge')
-    assert.equal(sections[1].order, 210)
-    const before = sections[0].text()
+  } finally {
+    dispose()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('pre-step appends the 24h reminder after the decision and only once per hour', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-mem-soul-pre-'))
+  const handlers = new Map()
+  const ctx = {
+    inject(deps, cb) {
+      if (deps.includes('systemPrompt')) cb({ systemPrompt: { section: () => {} } })
+    },
+    on(name, fn) {
+      if (!handlers.has(name)) handlers.set(name, [])
+      handlers.get(name).push(fn)
+    },
+  }
+  const dbPath = join(root, 'index.sqlite')
+  const dispose = apply(ctx, { sessionsRoot: join(root, 'sessions'), dbPath })
+  try {
+    const seeded = openDb(dbPath)
+    try {
+      seeded.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('soul:nudgeAt', ?)").run(String(Date.now() - 25 * 60 * 60 * 1000))
+    } finally { seeded.close() }
+    const pre = handlers.get('agent/pre-step')?.[0]
+    assert.equal(typeof pre, 'function')
+    const decision = {
+      kind: 'enter',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '今天好吗' }] }],
+    }
+    const next = async () => decision
+    const first = await pre({ agent: null, messages: [] }, next)
+    const added = first.messages.slice(decision.messages.length)
+    assert.equal(added.length, 1)
+    assert.equal(added[0].role, 'user')
+    assert.match(added[0].content[0].text, /^〔记忆提醒〕/)
+    const second = await pre({ agent: null, messages: [] }, next)
+    assert.equal(second.messages.length, decision.messages.length)
+  } finally {
+    dispose()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('soul memory assembly is stable between reads', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-mem-soul-prompt-'))
+  const sections = []
+  const ctx = {
+    inject(deps, cb) {
+      if (deps.includes('systemPrompt')) cb({ systemPrompt: { section: (section) => sections.push(section) } })
+    },
+    on() {},
+  }
+  const dispose = apply(ctx, { sessionsRoot: join(root, 'sessions'), dbPath: join(root, 'index.sqlite') })
+  try {
+    assert.equal(sections.length, 1)
+    assert.equal(sections[0].name, 'soul-memory')
+    assert.equal(sections[0].order, 200)
+    const soulSection = sections[0]
+    const before = soulSection.text()
     assert.equal(before, SOUL_EMPTY_COPY)
     assert.equal(before.includes('我已经在这里'), false)
 
@@ -183,8 +238,8 @@ test('system prompt sections are registered at order 200/210 and the page is sta
     } finally {
       handle.close()
     }
-    const first = sections[0].text()
-    const second = sections[0].text()
+    const first = soulSection.text()
+    const second = soulSection.text()
     assert.match(first, /我是爱慕织姬/)
     assert.equal(first, second, '同一内容两次组装必须完全一致')
   } finally {

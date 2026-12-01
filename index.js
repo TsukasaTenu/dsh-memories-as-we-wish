@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import { appendFileSync, mkdirSync, readFileSync, statfsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { openDb } from './lib/db.js'
 import { answerQuery, buildAndIndexEpisodes, findSessionEntry, indexSessionFile, listSessionEntries } from './lib/pipeline.js'
 import { DEFAULT_ONEBOT_HINT_PATTERNS } from './lib/parse.js'
@@ -23,7 +24,7 @@ import { reposeView } from './lib/repose.js'
 import { redatingView } from './lib/redating.js'
 import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
-import { renderSoul, soulRemainView, soulNudgeText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
+import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -62,6 +63,72 @@ export function createSerialGate() {
     const run = tail.then(task, task)
     tail = run.then(() => {}, () => {})
     return run
+  }
+}
+
+/** turn-stopping 的索引队列：先入队并立即返回，下一个宏任务合并 drain。 */
+export function createIndexQueue(indexNow, { onError = () => {} } = {}) {
+  const pending = new Map()
+  let timer = null
+
+  const keyOf = (agent) => agent?.session?.header?.id ?? agent?.session?.id ?? agent?.sessionId ?? null
+  const drain = () => {
+    timer = null
+    const items = [...pending.values()]
+    pending.clear()
+    for (const agent of items) {
+      try { indexNow(agent) } catch (error) { onError(error) }
+    }
+  }
+  return {
+    enqueue(agent) {
+      const id = keyOf(agent)
+      if (!id) return false
+      pending.set(id, agent)
+      if (!timer) {
+        timer = setTimeout(drain, 0)
+        if (typeof timer.unref === 'function') timer.unref()
+      }
+      return true
+    },
+    drainNow() {
+      if (timer) { clearTimeout(timer); timer = null }
+      drain()
+    },
+    pendingCount() { return pending.size },
+    clear() {
+      if (timer) { clearTimeout(timer); timer = null }
+      pending.clear()
+    },
+  }
+}
+
+/** 事件循环阻塞监控：每秒看一次 max 延迟，超过阈值写 journal。 */
+export function startLoopMonitor(journal, {
+  resolutionMs = 20,
+  thresholdMs = 500,
+  intervalMs = 1000,
+} = {}) {
+  if (typeof monitorEventLoopDelay !== 'function') return () => {}
+  let monitor
+  try {
+    monitor = monitorEventLoopDelay({ resolution: resolutionMs })
+    monitor.enable()
+  } catch { return () => {} }
+  let lastCheck = Date.now()
+  const timer = setInterval(() => {
+    let maxMs = 0
+    try { maxMs = monitor.max() / 1e6; monitor.reset() } catch { /* ignore */ }
+    const now = Date.now()
+    if (maxMs > thresholdMs) {
+      try { journal('loop-stall', { ms: Math.round(maxMs), sinceLast: now - lastCheck }) } catch { /* ignore */ }
+    }
+    lastCheck = now
+  }, intervalMs)
+  if (typeof timer.unref === 'function') timer.unref()
+  return () => {
+    try { clearInterval(timer) } catch { /* ignore */ }
+    try { monitor.disable() } catch { /* ignore */ }
   }
 }
 
@@ -566,12 +633,6 @@ export function apply(ctx, config = {}) {
             journal: (kind, detail) => safeJournal(handle, kind, detail),
           }),
         })
-        // 24 小时冷却的自省提醒：只有到点的那一次组装会带上一句，其余时间为空串（DSH 会丢弃空 section）。
-        scope.systemPrompt.section({
-          name: 'soul-nudge',
-          order: 210,
-          text: () => soulNudgeText(handle.db),
-        })
       })
     } else if (typeof ctx.systemPrompt?.section === 'function') {
       ctx.systemPrompt.section({
@@ -580,11 +641,6 @@ export function apply(ctx, config = {}) {
         text: () => renderSoul(handle.db, {
           journal: (kind, detail) => safeJournal(handle, kind, detail),
         }),
-      })
-      ctx.systemPrompt.section({
-        name: 'soul-nudge',
-        order: 210,
-        text: () => soulNudgeText(handle.db),
       })
     }
   } catch (error) {
@@ -902,6 +958,11 @@ export function apply(ctx, config = {}) {
     backfill.callTimes = backfill.callTimes.filter(t => t >= cutoff)
   }
 
+  const slowThrottlePhase = (phase, startedAt) => {
+    const ms = Date.now() - startedAt
+    if (ms > 300) safeJournal(handle, 'throttle-phase-slow', { phase, ms })
+  }
+
   async function backfillTick() {
     if (!cfg.backfillEnabled || !llmRef || backfill.running) return
     if (aggregating.size > 0) return // 正在增量聚合，跳过本 tick
@@ -915,6 +976,7 @@ export function apply(ctx, config = {}) {
       await waitDisk('backfill')
       if (!checkBackfillMemory()) return
       pruneBackfillCalls()
+      const selectAt = Date.now()
       const remaining = countPendingSegments(handle.db)
       if (!remaining) {
         if (!backfill.complete) {
@@ -922,6 +984,7 @@ export function apply(ctx, config = {}) {
           handle.journal('backfill-complete', { totalDone: backfill.totalDone })
           log(cfg, 'info', `backfill complete totalDone=${backfill.totalDone}`)
         }
+        slowThrottlePhase('backfill-select', selectAt)
         return
       }
       const minPending = Math.max(1, Number(cfg.backfillMinPending) || 60)
@@ -938,6 +1001,7 @@ export function apply(ctx, config = {}) {
           handle.journal('backfill-complete', { totalDone: backfill.totalDone, remaining, minPending })
           log(cfg, 'info', `backfill idle remaining=${remaining} minPending=${minPending} idleSessions=${idleSessionIds.length}`)
         }
+        slowThrottlePhase('backfill-select', selectAt)
         return
       }
       backfill.complete = false
@@ -947,18 +1011,31 @@ export function apply(ctx, config = {}) {
         stableSegments: Number(cfg.backfillStableSegments) || 2,
         idleSessionIds,
       })
-      if (!seg) return
+      if (!seg) {
+        slowThrottlePhase('backfill-select', selectAt)
+        return
+      }
       const rateLeft = Math.max(0, Number(cfg.backfillCallsPerMinute) - backfill.callTimes.length)
-      if (rateLeft <= 0) return
+      if (rateLeft <= 0) {
+        slowThrottlePhase('backfill-select', selectAt)
+        return
+      }
+      slowThrottlePhase('backfill-select', selectAt)
       const limit = Math.max(1, Math.min(Number(cfg.backfillBatch) || 5, rateLeft))
       sessionId = seg.session_id
       try { sessionMemBefore = process.memoryUsage() } catch { /* ignore */ }
-      let result = await aggregateNow(seg.session_id, {
-        includeTail: false,
-        maxSegments: limit,
-        beforeLlmCall: checkBackfillMemory,
-        markDone: false,
-      })
+      const aggregateAt = Date.now()
+      let result
+      try {
+        result = await aggregateNow(seg.session_id, {
+          includeTail: false,
+          maxSegments: limit,
+          beforeLlmCall: checkBackfillMemory,
+          markDone: false,
+        })
+      } finally {
+        slowThrottlePhase('backfill-aggregate', aggregateAt)
+      }
       const calls = Number(result?.llmCalls ?? result?.attemptedSegments ?? 0)
       const callNow = Date.now()
       for (let i = 0; i < calls; i++) backfill.callTimes.push(callNow)
@@ -1047,19 +1124,30 @@ export function apply(ctx, config = {}) {
     if (Date.now() < backfill.pauseUntil) return
     dayMainlineRunning = true
     try {
-      const r = await ensureDayMainlines(handle, llmRef, {
-        limit: 3,
-        timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
-        journal: (kind, detail) => handle.journal(kind, detail),
-        log: (msg) => log(cfg, 'info', msg),
-      })
+      const dayAt = Date.now()
+      let r
+      try {
+        r = await ensureDayMainlines(handle, llmRef, {
+          limit: 3,
+          timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
+          journal: (kind, detail) => handle.journal(kind, detail),
+          log: (msg) => log(cfg, 'info', msg),
+        })
+      } finally {
+        slowThrottlePhase('day-mainline', dayAt)
+      }
       if (r?.total) handle.journal('day-mainline-progress', r)
-      await ensureMonthThemes(handle, llmRef, {
-        limit: 1,
-        timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
-        journal: (kind, detail) => handle.journal(kind, detail),
-        log: (msg) => log(cfg, 'info', msg),
-      })
+      const monthAt = Date.now()
+      try {
+        await ensureMonthThemes(handle, llmRef, {
+          limit: 1,
+          timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
+          journal: (kind, detail) => handle.journal(kind, detail),
+          log: (msg) => log(cfg, 'info', msg),
+        })
+      } finally {
+        slowThrottlePhase('month-themes', monthAt)
+      }
     } finally {
       dayMainlineRunning = false
     }
@@ -1211,6 +1299,12 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // turn-stopping 只入队，索引放到下一个宏任务，避免阻塞 DSH 的串行 turn-stopping 钩子。
+  const indexQueue = createIndexQueue((agent) => indexNow(agent), {
+    onError: (error) => log(cfg, 'warn', `异步索引失败：${String(error?.message ?? error)}`),
+  })
+  const stopLoopMonitor = startLoopMonitor((kind, detail) => safeJournal(handle, kind, detail))
+
   // 单轮会话的最终输出在 turn-stopping 时可能还没落盘：延迟补扫一次（增量+幂等）
   const indexTimers = new Set()
   const scheduleIndex = (agent) => {
@@ -1237,44 +1331,86 @@ export function apply(ctx, config = {}) {
       })
   }
 
-  // 每轮结束：增量索引
+  // 每轮结束：索引只入队；其余同步工作分段计时（用于 turn-stop 延迟归因）。
   ctx.on('agent/turn-stopping', async (payload) => {
-    clearTurn(sidOf(payload))
-    if (!cfg.indexOnTurnStop) return
-    indexNow(payload?.agent)
-    scheduleIndex(payload?.agent)   // 最终输出可能还没落盘：延迟补扫（增量+幂等）
+    const startedAt = Date.now()
+    const sessionId = sidOf(payload)
+    const turn = Number(payload?.turn ?? 0)
+    safeJournal(handle, 'turnstop-enter', { sessionId, turn, at: startedAt })
+    clearTurn(sessionId)
+    let indexMs = 0
+    let pendingMs = 0
+    let settleMs = 0
+    let metaMs = 0
     try {
-      const header = payload?.agent?.session?.header
-      if (!header || !llmRef) return
-      const id = header.id
-      const turn = Number(payload?.turn ?? 0)
-      const settledSeq = Number(handle.getMeta(`settledSeq:${id}`) ?? 0)
-      const pending = pendingMessages(id, settledSeq).length
-      // turn-stopping 的 payload 里没有 messages：从索引里取最后一条 user 消息
-      const lastUser = (handle.db.prepare("SELECT text FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1").get(id)?.text) ?? ''
-      const farewell = /晚安|先这样|下次聊|拜拜|先睡|明天见/.test(lastUser)
-      const sceneTurn = Number(handle.getMeta(`sceneTurn:${id}`) ?? 0)
-      const settleTurn = Number(handle.getMeta(`settleTurn:${id}`) ?? 0)
-      const sceneDue = farewell || (turn > 0 && turn - sceneTurn >= cfg.sceneEvery)
-      const incDue = pending >= cfg.settleEvery || (turn > 0 && turn - settleTurn >= cfg.settleEvery)
-      // 每 20 轮：增量聚合重建（持久计数，不阻塞；失败保留机械 episodes）
-      const turnCount = Number(handle.getMeta(`turnCount:${id}`) ?? 0) + 1
-      handle.setMeta(`turnCount:${id}`, turnCount)
-      if (turnCount % 20 === 0) {
-        const lastAggTurn = Number(handle.getMeta(`lastAggTurn:${id}`) ?? 0)
-        if (lastAggTurn !== turnCount) {
-          handle.setMeta(`lastAggTurn:${id}`, turnCount)
-          aggregateOnTurn(id, turnCount)   // fire-and-forget
+      if (!cfg.indexOnTurnStop) return
+      const indexAt = Date.now()
+      indexQueue.enqueue(payload?.agent)
+      scheduleIndex(payload?.agent)   // 最终输出可能还没落盘：延迟补扫（增量+幂等）
+      indexMs = Date.now() - indexAt
+      try {
+        const header = payload?.agent?.session?.header
+        if (!header || !llmRef) return
+        const id = header.id
+        const pendingAt = Date.now()
+        const settledSeq = Number(handle.getMeta(`settledSeq:${id}`) ?? 0)
+        const pending = pendingMessages(id, settledSeq).length
+        // turn-stopping 的 payload 里没有 messages：从索引里取最后一条 user 消息
+        const lastUser = (handle.db.prepare("SELECT text FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1").get(id)?.text) ?? ''
+        const farewell = /晚安|先这样|下次聊|拜拜|先睡|明天见/.test(lastUser)
+        pendingMs = Date.now() - pendingAt
+        const metaAt = Date.now()
+        const sceneTurn = Number(handle.getMeta(`sceneTurn:${id}`) ?? 0)
+        const settleTurn = Number(handle.getMeta(`settleTurn:${id}`) ?? 0)
+        const sceneDue = farewell || (turn > 0 && turn - sceneTurn >= cfg.sceneEvery)
+        const incDue = pending >= cfg.settleEvery || (turn > 0 && turn - settleTurn >= cfg.settleEvery)
+        // 每 20 轮：增量聚合重建（持久计数，不阻塞；失败保留机械 episodes）
+        const turnCount = Number(handle.getMeta(`turnCount:${id}`) ?? 0) + 1
+        handle.setMeta(`turnCount:${id}`, turnCount)
+        if (turnCount % 20 === 0) {
+          const lastAggTurn = Number(handle.getMeta(`lastAggTurn:${id}`) ?? 0)
+          if (lastAggTurn !== turnCount) {
+            handle.setMeta(`lastAggTurn:${id}`, turnCount)
+            aggregateOnTurn(id, turnCount)   // fire-and-forget
+          }
         }
+        metaMs = Date.now() - metaAt
+        const settleAt = Date.now()
+        if (sceneDue) runSettle(payload.agent, 'scene', turn)
+        else if (incDue) runSettle(payload.agent, 'incremental', turn)
+        settleMs = Date.now() - settleAt
+      } catch (error) {
+        log(cfg, 'warn', `结算异常（已忽略）：${String(error?.message ?? error)}`)
       }
-      if (sceneDue) runSettle(payload.agent, 'scene', turn)
-      else if (incDue) runSettle(payload.agent, 'incremental', turn)
-    } catch (error) {
-      log(cfg, 'warn', `结算异常（已忽略）：${String(error?.message ?? error)}`)
+    } finally {
+      const totalMs = Date.now() - startedAt
+      if (totalMs > 50) {
+        safeJournal(handle, 'turnstop-exit', {
+          sessionId, turn, indexMs, pendingMs, settleMs, metaMs, totalMs,
+        })
+      }
     }
   })
 
-  // 每轮开始：先自愈工具（必须在请求工具表组装前），再做触发式注入。
+  // 24h 自省提醒：临时末尾 user 消息（不进系统提示、不写索引）。同一轮/一小时只发一次。
+  const attachSoulReminder = (decision) => {
+    try {
+      const text = soulReminderText(handle.db)
+      if (!text) return decision
+      const msg = {
+        id: randomUUID(), role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'plugin:dsh-memory', form: 'soul-reminder' },
+      }
+      safeJournal(handle, 'soul-reminder-injected', { chars: text.length })
+      return { ...decision, messages: [...(decision.messages ?? []), msg] }
+    } catch (error) {
+      log(cfg, 'warn', `灵魂记忆提醒注入失败（已忽略）：${String(error?.message ?? error)}`)
+      return decision
+    }
+  }
+
+  // 每轮开始：先自愈工具（必须在请求工具表组装前），再做触发式注入；提醒排在触发块之后。
   ctx.on('agent/pre-step', async (payload, next) => {
     const agent = payload?.agent
     if (agent) activeAgents.add(agent)
@@ -1283,37 +1419,39 @@ export function apply(ctx, config = {}) {
     journalToolsSchemas(agent)
     touchTurn(sidOf(payload))
     const decision = await next()
+    if (decision?.kind !== 'enter') return decision
+    let out = decision
     try {
-      if (decision?.kind !== 'enter') return decision
       const query = lastUserText(decision.messages) ?? lastUserText(payload?.messages)
-      if (!query) return decision
-      indexNow(payload?.agent)
-      const r = answerQuery(handle, query, {
-        entities: cfg.entities, now: Date.now(), threshold: cfg.gateThreshold,
-        limit: cfg.limit,
-      })
-      handle.journal('trigger', {
-        query: query.slice(0, 200), triggered: r.triggered, reason: r.reason,
-        score: r.score, chars: r.block?.chars,
-        injected: r.block?.text ?? '', picked: r.picked ?? 0,
-        episodes: (r.results ?? []).slice(0, 5).map(e => ({ id: e.id, range: [e.start_seq, e.end_seq] })),
-        components: r.components ?? null,
-      })
-      if (!r.triggered) {
-        log(cfg, 'info', `未触发（${r.reason}${r.score ? ` score=${r.score}` : ''}）`)
-        return decision
+      if (query) {
+        indexNow(payload?.agent)
+        const r = answerQuery(handle, query, {
+          entities: cfg.entities, now: Date.now(), threshold: cfg.gateThreshold,
+          limit: cfg.limit,
+        })
+        handle.journal('trigger', {
+          query: query.slice(0, 200), triggered: r.triggered, reason: r.reason,
+          score: r.score, chars: r.block?.chars,
+          injected: r.block?.text ?? '', picked: r.picked ?? 0,
+          episodes: (r.results ?? []).slice(0, 5).map(e => ({ id: e.id, range: [e.start_seq, e.end_seq] })),
+          components: r.components ?? null,
+        })
+        if (!r.triggered) {
+          log(cfg, 'info', `未触发（${r.reason}${r.score ? ` score=${r.score}` : ''}）`)
+        } else {
+          const msg = {
+            id: randomUUID(), role: 'user',
+            content: [{ type: 'text', text: r.block.text }],
+            source: { kind: 'plugin:dsh-memory', form: 'trigger-block' },
+          }
+          log(cfg, 'info', `注入 ${r.block.chars} 字符（score=${r.score}）`)
+          out = { ...decision, messages: [...decision.messages, msg] }
+        }
       }
-      const msg = {
-        id: randomUUID(), role: 'user',
-        content: [{ type: 'text', text: r.block.text }],
-        source: { kind: 'plugin:dsh-memory', form: 'trigger-block' },
-      }
-      log(cfg, 'info', `注入 ${r.block.chars} 字符（score=${r.score}）`)
-      return { ...decision, messages: [...decision.messages, msg] }
     } catch (error) {
       log(cfg, 'warn', `触发注入失败，按原样放行：${String(error?.message ?? error)}`)
-      return decision
     }
+    return attachSoulReminder(out)
   }, { prepend: true })
 
   // agent 创建时就注册到它的 scope；resume/重启后的旧 agent 由 pre-step 兜底。
@@ -1478,6 +1616,8 @@ export function apply(ctx, config = {}) {
   })
 
   return () => {
+    stopLoopMonitor()
+    indexQueue.clear()
     for (const t of indexTimers) { try { clearTimeout(t) } catch { /* noop */ } }
     indexTimers.clear()
     try { handle.close() } catch { /* ignore */ }

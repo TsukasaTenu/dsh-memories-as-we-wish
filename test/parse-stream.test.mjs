@@ -56,6 +56,13 @@ test('extractMessages 使用传入的 onebotHintPatterns', () => {
   assert.equal(m.text, '正文')
 })
 
+test('24h soul reminder trailing user message is never indexed', () => {
+  const ev = user(9, '〔记忆提醒〕（这一行是系统加的，不是对方说的话。）')
+  assert.equal(extractMessageFromEvent(ev), null)
+  assert.equal(extractMessages([ev]).length, 0)
+  assert.equal(extractMessageFromEvent(user(10, '〔记忆提醒〕只是普通开头')), null)
+})
+
 test('readSessionOrigin 只读首个 session 事件即可判子代理', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-origin-'))
   try {
