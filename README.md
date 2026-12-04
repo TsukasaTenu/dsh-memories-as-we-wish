@@ -4,7 +4,7 @@
 
 适用情景：长期陪伴的人格型个人助手，用于生活细节、过往经历、情感事件等的拟人类型回忆。
 
-不擅长情境：大型项目、决策历史、工程知识等。工具不含决策压缩、fact断言等能力，希望模型同时具有两种记忆能力可以尝试与**hindsight**一同安装。
+不擅长情境：大型项目、决策历史、工程知识等。工具不含决策压缩与工程知识整理，只对「关于人且长期成立」的事实做结构化断言（`memory_recognize`）；希望模型同时具有两种记忆能力可以尝试与**hindsight**一同安装。
 
 ## 能力
 
@@ -31,6 +31,12 @@
     - 每次写入前自动保存快照，每块保留最近 20 版；回滚前也会先给当前文本存一版，可以再滚回来
     - 三块合计预算 30,000 字（约 2 万 token），按 15% / 20% / 65% 上限分配，不必填满；超限拒绝写入而不是截断
     - 内容变化对所有会话立即生效（每次组装现读库，不缓存）；另有一条 24 小时冷却的自省提醒，平时不出现，只在「一天多没更新过这一页」时作为一条临时注入消息送达（不进索引、不算对话）
+
+6. **结构化事实（版本链，可选）**
+    - `memory_recognize`：读「关于人且长期成立」的事实（养过什么、住在哪、做什么、偏好、称呼、身份关系），`query` 可选；默认输出带「第 N 版 · 自 YYYY-MM-DD」与 `#seq「原文」`
+    - `history: #id`：按版本倒序列出该事实的全部历史快照
+    - 写入四态：同值 NOOP、明确变更时旧行 `superseded` + `valid_to` + `superseded_by` 指向新行、多值并存、判断不了的进 `conflicts` 等人工复核
+    - 事实不会自动注入，也不参与 episode 检索；它是「可查的断言」，不是「回忆的正文」
 
 ## 注意：新会话不会主动全文级回想
 
@@ -103,7 +109,7 @@ dsh plugin --profile <name> add dsh-memories-as-we-wish
 
 提供索引层面支持 onebot 渠道（`dsh-qfish`）：会话里 `kind: "onebot"` 的用户消息会被正常索引，平台注入提示行剥离，不会混进 quote / summary / 注入内容。
 
-工具层面会自动注册到全局与当前 agent 作用域；如果会话的工具集在一段时间后丢失，插件会在下一次请求构建前自愈补回。若 `dsh-qfish` 另有工具许可/白名单，仍需要在它那边放行 `memory_recall` / `memory_remember` / `memory_relink` / `memory_repose` / `memory_redating` / `memory_remain`。
+工具层面会自动注册到全局与当前 agent 作用域；如果会话的工具集在一段时间后丢失，插件会在下一次请求构建前自愈补回。若 `dsh-qfish` 另有工具许可/白名单，仍需要在它那边放行 `memory_recall` / `memory_remember` / `memory_relink` / `memory_repose` / `memory_redating` / `memory_remain` / `memory_recognize`。
 
 - 剥离规则可配置：`onebotHintPatterns`，只剥离**整行**以 `（`/`(` 开头、以 `）`/`)` 结尾且命中短语的行
 - 干跑（不写库）：`node tools/scan-onebot-hints.mjs --sessions <DSH_HOME>/sessions`，会报命中率与未命中样本

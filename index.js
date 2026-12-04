@@ -25,6 +25,7 @@ import { redatingView } from './lib/redating.js'
 import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
+import { recognizeFacts, FACTS_TOOL_DESCRIPTION } from './lib/facts.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -599,7 +600,7 @@ export function apply(ctx, config = {}) {
   const dbPath = resolveDbPath(cfg)
   if (dbPath !== ':memory:') mkdirSync(join(dbPath, '..'), { recursive: true })
   const handle = openDb(dbPath)
-  migrate(handle.db)
+  migrate(handle.db, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
   // 启动时按“首 session 事件”判定子代理，一次性清掉它们的索引。
   // 解析失败按根会话处理（宁可多索引，不误删用户会话）；清理失败不阻断启动。
   const subagentIds = new Set()
@@ -664,7 +665,7 @@ export function apply(ctx, config = {}) {
   const activeAgents = new Set()
   const agentRegisterCounts = new Map()
   const toolsSchemasSeen = new Map()
-  const MEMORY_TOOL_NAMES = ['memory_recall', 'memory_remember', 'memory_relink', 'memory_repose', 'memory_redating', 'memory_remain']
+  const MEMORY_TOOL_NAMES = ['memory_recall', 'memory_remember', 'memory_relink', 'memory_repose', 'memory_redating', 'memory_remain', 'memory_recognize']
   const debugJournal = (kind, detail) => {
     if (cfg.debugTools) safeJournal(handle, kind, detail)
   }
@@ -1497,6 +1498,7 @@ export function apply(ctx, config = {}) {
       memory_repose: !!toolsSvc?.get?.('memory_repose'),
       memory_redating: !!toolsSvc?.get?.('memory_redating'),
       memory_remain: !!toolsSvc?.get?.('memory_remain'),
+      memory_recognize: !!toolsSvc?.get?.('memory_recognize'),
     })
     const hasGet = typeof toolsSvc?.get
     const scopeHasRegister = typeof toolsSvc?.register
@@ -1627,7 +1629,24 @@ export function apply(ctx, config = {}) {
           cfg.debugTools)
       },
     }
-    toolDefs = [searchTool, readTool, relinkTool, reposeTool, redatingTool, remainTool]
+    const recognizeTool = {
+      name: 'memory_recognize',
+      description: FACTS_TOOL_DESCRIPTION,
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '可选，关键词；按 statement / 引语 / object / predicate 匹配' },
+          subject: { type: 'string', description: '可选，对方 / 我 / 我们' },
+          history: { type: 'integer', description: '可选，事实编号 #id；返回该条的全部历史版本' },
+        },
+        required: [],
+      },
+      output: { schema: { type: 'string' }, render: (_a, value) => [{ type: 'text', text: String(value ?? '') }] },
+      async execute(args) {
+        return journalToolCall(handle, 'memory_recognize', args, () => recognizeFacts(handle.db, args), cfg.debugTools)
+      },
+    }
+    toolDefs = [searchTool, readTool, relinkTool, reposeTool, redatingTool, remainTool, recognizeTool]
     ensureGlobalTools('inject')
     debugJournal('tools-diag', { phase: 'after', post: presence() })
     // 已存在的 agent（例如插件后加载/热重载）也补一份，不等下一轮。
