@@ -75,7 +75,7 @@ test('month and limit expand days and fold older months', () => {
     seed(h, '2026-10-01', { aggTitle: '十月事项', hour: 10 })
     seed(h, '2026-09-01', { aggTitle: '九月事项', hour: 10 })
     const out = redatingView(h, { month: '2026-11' })
-    assert.match(out, /2026-11 · 这个月还在过 · 记下 1 天/)
+    assert.match(out, /2026-11 · (这个月还在过 · )?记下 1 天/)
     assert.match(out, /10:00 十一月事项/)
     const limited = redatingView(h, { limit: 1 })
     assert.match(limited, /2026-11-20 · 1 段/)

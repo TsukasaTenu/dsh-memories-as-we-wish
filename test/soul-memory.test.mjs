@@ -8,6 +8,7 @@ import { apply } from '../index.js'
 import { openDb } from '../lib/db.js'
 import {
   SOUL_EMPTY_COPY,
+  SOUL_PREFIX_COPY,
   SOUL_NUDGE_COOLDOWN_MS,
   readSoul,
   renderSoul,
@@ -22,9 +23,26 @@ function withDb(fn) {
   try { return fn(handle.db) } finally { handle.close() }
 }
 
+test('soul memory: the fixed prefix is always injected, even when every block is empty', () => {
+  withDb((db) => {
+    assert.equal(renderSoul(db), `${SOUL_PREFIX_COPY}\n\n${SOUL_EMPTY_COPY}`)
+  })
+})
+
+test('soul memory: the fixed prefix comes before the three sections', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'self', content: '我是爱慕织姬。' })
+    const text = renderSoul(db)
+    const prefixAt = text.indexOf(SOUL_PREFIX_COPY)
+    assert.notEqual(prefixAt, -1, '前缀必须在正文里')
+    assert.ok(prefixAt < text.indexOf('## 我是谁'), '前缀必须在「我是谁」之前')
+    assert.equal(text.indexOf('## 我是谁'), prefixAt + SOUL_PREFIX_COPY.length + 2)
+  })
+})
+
 test('soul memory: empty database renders only the empty state', () => {
   withDb((db) => {
-    assert.equal(renderSoul(db), SOUL_EMPTY_COPY)
+    assert.equal(renderSoul(db), `${SOUL_PREFIX_COPY}\n\n${SOUL_EMPTY_COPY}`)
   })
 })
 
@@ -60,7 +78,7 @@ test('soul memory: over-budget write is rejected and leaves the block unchanged'
     const receipt = soulRemainView(db, { section: 'self', content: 'x'.repeat(4501) })
     assert.match(receipt, /还差 1 字/)
     assert.equal(readSoul(db).self, '')
-    assert.equal(renderSoul(db), SOUL_EMPTY_COPY)
+    assert.equal(renderSoul(db), `${SOUL_PREFIX_COPY}\n\n${SOUL_EMPTY_COPY}`)
   })
 })
 
@@ -229,7 +247,7 @@ test('soul memory assembly is stable between reads', () => {
     assert.equal(sections[0].order, 200)
     const soulSection = sections[0]
     const before = soulSection.text()
-    assert.equal(before, SOUL_EMPTY_COPY)
+    assert.equal(before, `${SOUL_PREFIX_COPY}\n\n${SOUL_EMPTY_COPY}`)
     assert.equal(before.includes('我已经在这里'), false)
 
     const handle = openDb(join(root, 'index.sqlite'))
