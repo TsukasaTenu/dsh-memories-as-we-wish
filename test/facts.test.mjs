@@ -4,7 +4,9 @@ import { openDb } from '../lib/db.js'
 import {
   FACT_STATEMENT_MAX, factSegments, findQuoteSeq, insertFact, migrateFactsV2,
   normalizeFact, parseFactsResponse, recognizeFacts, extractAllFacts,
+  factsBackfillPass, factBacklog,
 } from '../lib/facts.js'
+import { applyScene } from '../lib/extract.js'
 import { migrate } from '../lib/store.js'
 
 async function withDb(fn) {
@@ -25,6 +27,23 @@ function seedOne(handle) {
     VALUES(?,?,?,?,?,?,?,?,?)`).run(
     's1', 650017544, 650017544, '对方养过兔子', '对方说过养过一只叫雪球的兔子。',
     '对方说以前养过一只兔子，名字真的叫雪球。', 'fact', 0, 1_700_000_000_000,
+  )
+  return db
+}
+
+function seedTwoFactSegments(handle) {
+  const db = seedOne(handle)
+  db.prepare('INSERT INTO messages(seq,session_id,role,time,text) VALUES(?,?,?,?,?)')
+    .run(650017545, 's1', 'assistant', 1_700_000_001_000, '对方说住在海边。')
+  db.prepare(`INSERT INTO episodes_v2(session_id,start_seq,end_seq,start_at,end_at,title,body,quote,quote_seq)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(
+    's1', 650017545, 650017545, 1_700_000_001_000, 1_700_000_001_000,
+    '对方住在海边', '对方说住在海边。', '对方说住在海边。', 650017545,
+  )
+  db.prepare(`INSERT INTO episode_aggregates(session_id,start_seq,end_seq,title,summary,quote,kind,first,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(
+    's1', 650017545, 650017545, '对方住在海边', '对方住在海边。',
+    '对方说住在海边。', 'fact', 0, 1_700_000_001_000,
   )
   return db
 }
@@ -200,3 +219,69 @@ test('recognize filters by query/subject and has empty state', async () => await
   assert.match(recognizeFacts(db, { subject: '我' }), /我 · 喜欢：星空/)
   assert.equal(recognizeFacts(db, { query: '不存在' }), '（没有确认过的事实）')
 }))
+
+test('factsBackfillPass processes at most limit and journals facts-backfill, then goes idle', async () => await withDb(async (handle) => {
+  seedTwoFactSegments(handle)
+  const llm = fakeLlm([
+    JSON.stringify({ facts: [{ subject: '对方', predicate: '养过', object: '兔子雪球', statement: '对方养过兔子', quote: '名字真的叫雪球' }] }),
+    JSON.stringify({ facts: [{ subject: '对方', predicate: '住在', object: '海边', statement: '对方住在海边', quote: '住在海边' }] }),
+  ])
+  const events = []
+  const first = await factsBackfillPass(handle.db, llm, { limit: 1, journal: (k, d) => events.push([k, d]) })
+  assert.equal(first.processed, 1)
+  assert.equal(first.facts, 1)
+  assert.equal(first.seen, 1)
+  assert.equal(llm.calls, 1)
+  const backfillEvent = events.find(([kind]) => kind === 'facts-backfill')
+  assert.equal(backfillEvent[1].processed, 1)
+  assert.equal(backfillEvent[1].seen, 1)
+
+  const second = await factsBackfillPass(handle.db, llm, { limit: 1, journal: (k, d) => events.push([k, d]) })
+  assert.equal(second.processed, 1)
+  assert.equal(second.seen, 0)
+  assert.equal(llm.calls, 2)
+
+  const idle = await factsBackfillPass(handle.db, llm, { limit: 1, journal: (k, d) => events.push([k, d]) })
+  assert.equal(idle.skipped, 'idle')
+  assert.equal(llm.calls, 2)
+  assert.ok(events.some(([kind]) => kind === 'facts-backfill-idle'))
+  assert.deepEqual(factBacklog(handle.db), { total: 2, unseen: 0 })
+}))
+
+test('factsBackfillPass with factsBackfillEnabled=false does not call llm', async () => await withDb(async (handle) => {
+  seedOne(handle)
+  const llm = fakeLlm([JSON.stringify({ facts: [] })])
+  const events = []
+  const r = await factsBackfillPass(handle.db, llm, { enabled: false, journal: (k, d) => events.push([k, d]) })
+  assert.equal(r.skipped, 'disabled')
+  assert.equal(llm.calls, 0)
+  assert.equal(events.length, 0)
+}))
+
+test('applyScene counts facts and locates missing source_seq from quote', async () => await withDb((handle) => {
+  const db = handle.db
+  const seq = 700000001
+  db.prepare('INSERT INTO messages(seq,session_id,role,time,text) VALUES(?,?,?,?,?)')
+    .run(seq, 's2', 'assistant', 1_700_200_000_000, '他说他养过一只叫雪球的兔子。')
+  const fact = {
+    subject: '对方', category: 'person', attribute: 'pet',
+    value: '养过一只叫雪球的兔子', quote: '养过一只叫雪球的兔子',
+    source_seq: null, cardinality: 'single',
+  }
+  const events = []
+  const out = applyScene(db, { facts: [fact] }, {
+    sessionId: 's2', from: seq, to: seq, journal: (kind, detail) => events.push([kind, detail]), now: 1_700_200_000_000,
+  })
+  assert.equal(out.facts, 1)
+  assert.equal(out.factRejected, 0)
+  assert.equal(out.factNoop, 0)
+  assert.equal(db.prepare('SELECT source_seq FROM facts WHERE attribute=?').get('pet').source_seq, seq)
+
+  const again = applyScene(db, { facts: [fact] }, {
+    sessionId: 's2', from: seq, to: seq, journal: (kind, detail) => events.push([kind, detail]), now: 1_700_200_000_000,
+  })
+  assert.equal(again.facts, 1)
+  assert.equal(again.factNoop, 1)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM facts').get().n, 1)
+}))
+

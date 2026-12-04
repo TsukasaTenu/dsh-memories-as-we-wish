@@ -197,6 +197,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 | `backfillCallsPerMinute` | `12` | 每分钟 LLM 调用上限 |
 | `backfillMemHeapBytes` / `backfillMemRssBytes` | `600MB` / `900MB` | 内存阈值，超过暂停回填（保证宿主整体 < 1GB） |
 | `backfillFailuresBeforePause` / `backfillFailurePauseMs` | `3` / `300000` | 连续失败暂停策略 |
+| `factsBackfillEnabled` | `true` | 常驻回填中处理 `kind='fact'` 段，每 tick 最多 2 段；关闭后不跑事实回填 |
 | `debugTools` | `false` | 工具注册/自愈/调用诊断日志；默认关闭，发布版不写探针 |
 
 ## 聚合触发与常驻回填

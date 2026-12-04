@@ -25,7 +25,7 @@ import { redatingView } from './lib/redating.js'
 import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
-import { recognizeFacts, FACTS_TOOL_DESCRIPTION } from './lib/facts.js'
+import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -424,6 +424,8 @@ const DEFAULTS = {
   /** 连续失败 3 段暂停 5 分钟 */
   backfillFailuresBeforePause: 3,
   backfillFailurePauseMs: 300_000,
+  /** 结构化事实回填：挂在常驻回填 tick 上，每 tick 最多 2 段 kind='fact' */
+  factsBackfillEnabled: true,
   debugLog: '',
   /** 工具注册/自愈/调用诊断日志；默认关闭，发布版不写探针 */
   debugTools: false,
@@ -1111,7 +1113,9 @@ export function apply(ctx, config = {}) {
       if (backfill.timer) return
       backfill.timer = setInterval(() => {
         backfillTick().catch((error) => log(cfg, 'warn', `backfill 异常：${String(error?.message ?? error)}`))
-        dayMainlineTick().catch((error) => log(cfg, 'warn', `day-mainline 异常：${String(error?.message ?? error)}`))
+        dayMainlineTick()
+          .then(() => factsBackfillTick())
+          .catch((error) => log(cfg, 'warn', `day-mainline/facts 异常：${String(error?.message ?? error)}`))
       }, Math.max(5_000, Number(cfg.backfillIntervalMs) || 30_000))
       if (typeof backfill.timer.unref === 'function') backfill.timer.unref()
     }
@@ -1153,6 +1157,50 @@ export function apply(ctx, config = {}) {
       dayMainlineRunning = false
     }
   }
+
+  let factsBackfillRunning = false
+  let factsBackfillIdleNotified = false
+  async function factsBackfillTick() {
+    if (!cfg.factsBackfillEnabled || !cfg.backfillEnabled || !llmRef || factsBackfillRunning) return
+    if (backfill.running || dayMainlineRunning) return
+    if (isAnyTurnActive()) return
+    if (Date.now() < backfill.pauseUntil) return
+
+    let backlog
+    try { backlog = factBacklog(handle.db) } catch (error) {
+      log(cfg, 'warn', `facts 回填积压检查失败：${String(error?.message ?? error)}`)
+      return
+    }
+    if (!backlog.unseen) {
+      if (!factsBackfillIdleNotified) {
+        factsBackfillIdleNotified = true
+        handle.journal('facts-backfill-idle', { candidates: backlog.total, unseen: 0 })
+      }
+      return
+    }
+    factsBackfillIdleNotified = false
+    factsBackfillRunning = true
+    try {
+      const at = Date.now()
+      let r
+      try {
+        r = await factsBackfillPass(handle.db, llmRef, {
+          enabled: true,
+          limit: 2,
+          timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
+          journal: (kind, detail) => handle.journal(kind, detail),
+        })
+      } finally {
+        slowThrottlePhase('facts-backfill', at)
+      }
+      if (r?.failed) log(cfg, 'warn', `facts 回填有 ${r.failed} 段失败，下轮继续`)
+    } catch (error) {
+      log(cfg, 'warn', `facts 回填异常：${String(error?.message ?? error)}`)
+    } finally {
+      factsBackfillRunning = false
+    }
+  }
+
 
   // ---------- 整个终端索引 / 首次安装全局重建 ----------
   // 一个终端 = 一个人格：扫 sessionsRoot 下所有 workspace 的会话，全部进同一个库。
