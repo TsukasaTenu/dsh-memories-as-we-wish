@@ -248,6 +248,23 @@ test('factsBackfillPass processes at most limit and journals facts-backfill, the
   assert.deepEqual(factBacklog(handle.db), { total: 2, unseen: 0 })
 }))
 
+test('promise segments are included in factSegments and factsBackfillPass', async () => await withDb(async (handle) => {
+  seedOne(handle)
+  handle.db.prepare("UPDATE episode_aggregates SET kind = 'promise'").run()
+  const segments = factSegments(handle.db)
+  assert.equal(segments.length, 1)
+  const llm = fakeLlm([JSON.stringify({ facts: [{
+    subject: '对方', predicate: '约定', object: '下周继续', statement: '对方说好下周继续',
+    quote: '名字真的叫雪球',
+  }] })])
+  const events = []
+  const r = await factsBackfillPass(handle.db, llm, { limit: 1, journal: (k, d) => events.push([k, d]) })
+  assert.equal(r.processed, 1)
+  assert.equal(r.facts, 1)
+  assert.equal(llm.calls, 1)
+  assert.ok(events.some(([kind, detail]) => kind === 'facts-backfill' && detail.seen === 0))
+}))
+
 test('factsBackfillPass with factsBackfillEnabled=false does not call llm', async () => await withDb(async (handle) => {
   seedOne(handle)
   const llm = fakeLlm([JSON.stringify({ facts: [] })])
