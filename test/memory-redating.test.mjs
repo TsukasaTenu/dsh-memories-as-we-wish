@@ -21,7 +21,8 @@ function withDb(fn) {
 
 function at(day, hour = 12, minute = 0) {
   const [y, m, d] = day.split('-').map(Number)
-  return new Date(y, m - 1, d, hour, minute, 0, 0).getTime()
+  const pad = (n) => String(n).padStart(2, '0')
+  return new Date(`${y}-${pad(m)}-${pad(d)}T${pad(hour)}:${pad(minute ?? 0)}:00+08:00`).getTime()
 }
 
 function seed(handle, day, { aggTitle = '', hour = 12, body = null, kind = '', first = false } = {}) {

@@ -20,8 +20,9 @@ function withDb(fn) {
   return result
 }
 function at(day, hour = 12) {
-  const [y, m, d] = day.split('-').map(Number)
-  return new Date(y, m - 1, d, hour, 0, 0, 0).getTime()
+  const [, m, d] = day.split('-').map(Number)
+  const pad = (n) => String(n).padStart(2, '0')
+  return new Date(`${day}T${pad(hour)}:00:00+08:00`).getTime()
 }
 function seed(handle, day, hour, title, body = '正文', { quote = '', kind = 'promise' } = {}) {
   const startSeq = 80000000 + Number(day.replaceAll('-', '')) * 10 + hour

@@ -231,6 +231,122 @@ test('pre-step appends the 24h reminder after the decision and only once per hou
   }
 })
 
+test('soul patch: unique old is replaced once, other text is untouched', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: '第一段\n第二段\n第三段' })
+    const events = []
+    const receipt = soulRemainView(
+      db,
+      { section: 'relation', old: '第二段', new: '改过的第二段' },
+      { journal: (kind, detail) => events.push([kind, detail]) },
+    )
+    assert.equal(readSoul(db).relation, '第一段\n改过的第二段\n第三段')
+    assert.match(receipt, /已写入「我们」/)
+    assert.match(receipt, /第 2 版/)
+    assert.match(receipt, /改动前 30 字：第一段 第二段 第三段/)
+    assert.match(receipt, /改动后 30 字：第一段 改过的第二段 第三段/)
+    assert.deepEqual(events.map(e => e[0]), ['soul-write'])
+    assert.deepEqual(events[0][1], { section: 'relation', mode: 'patch', beforeLen: 11, afterLen: 14, version: 2 })
+  })
+})
+
+test('soul patch: zero matches is rejected with context and leaves the block unchanged', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: '甲乙丙' })
+    const before = readSoul(db).relation
+    const version = soulVersion(db)
+    const events = []
+    const receipt = soulRemainView(
+      db,
+      { section: 'relation', old: '没有这句', new: '不会写进去' },
+      { journal: (kind, detail) => events.push([kind, detail]) },
+    )
+    assert.match(receipt, /没找到要改的那句，没动/)
+    assert.match(receipt, /当前开头 20 字：甲乙丙/)
+    assert.equal(readSoul(db).relation, before)
+    assert.equal(soulVersion(db), version)
+    assert.deepEqual(events, [['soul-patch-reject', { section: 'relation', reason: 'not-found', matches: 0 }]])
+  })
+})
+
+test('soul patch: multiple matches are rejected with each context', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: '同一句 中间 同一句' })
+    const before = readSoul(db).relation
+    const events = []
+    const receipt = soulRemainView(
+      db,
+      { section: 'relation', old: '同一句', new: '改' },
+      { journal: (kind, detail) => events.push([kind, detail]) },
+    )
+    assert.match(receipt, /找到 2 处/)
+    assert.match(receipt, /第1处前20字/)
+    assert.match(receipt, /第2处前20字/)
+    assert.equal(readSoul(db).relation, before)
+    assert.deepEqual(events, [['soul-patch-reject', { section: 'relation', reason: 'ambiguous', matches: 2 }]])
+  })
+})
+
+test('soul history: 20 snapshots per section, oldest dropped, versions stay ordered', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: 'v0' })
+    for (let i = 1; i <= 20; i++) soulRemainView(db, { section: 'relation', append: `\n${i}` })
+    const rows = db.prepare('SELECT version FROM soul_history WHERE section = ? ORDER BY version').all('relation')
+    assert.equal(rows.length, 20)
+    assert.equal(rows[0].version, 1)
+    assert.equal(rows[rows.length - 1].version, 20)
+  })
+})
+
+test('soul rollback: restores target text, snapshots current first, and can roll back again', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: 'alpha beta' })
+    soulRemainView(db, { section: 'relation', old: 'beta', new: 'gamma' })
+    assert.equal(readSoul(db).relation, 'alpha gamma')
+
+    const back = soulRemainView(db, { section: 'relation', version: 1 })
+    assert.match(back, /已回滚「我们」到第 1 版/)
+    assert.equal(readSoul(db).relation, 'alpha beta')
+    assert.equal(soulVersion(db), 3)
+
+    const again = soulRemainView(db, { section: 'relation', version: 2 })
+    assert.match(again, /已回滚「我们」到第 2 版/)
+    assert.equal(readSoul(db).relation, 'alpha gamma')
+    assert.equal(soulVersion(db), 4)
+  })
+})
+
+test('soul rollback: missing version is rejected and lists recent five', () => {
+  withDb((db) => {
+    soulRemainView(db, { section: 'relation', content: 'alpha' })
+    const before = readSoul(db).relation
+    const receipt = soulRemainView(db, { section: 'relation', version: 999 })
+    assert.match(receipt, /没有第 999 版，没动/)
+    assert.match(receipt, /最近 5 版：/)
+    assert.match(receipt, /v0 · /)
+    assert.equal(readSoul(db).relation, before)
+  })
+})
+
+test('soul patch: append then patch keeps the history version chain and is visible to another handle', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-mem-soul-history-'))
+  const path = join(root, 'index.sqlite')
+  const a = openDb(path)
+  const b = openDb(path)
+  try {
+    soulRemainView(a.db, { section: 'relation', append: '第一句' })
+    soulRemainView(a.db, { section: 'relation', old: '第一句', new: '第二句' })
+    assert.equal(readSoul(b.db).relation, '第二句')
+    assert.equal(soulVersion(b.db), 2)
+    const versions = b.db.prepare('SELECT version FROM soul_history WHERE section = ? ORDER BY version').all('relation')
+    assert.deepEqual(versions.map(r => r.version), [0, 1])
+  } finally {
+    a.close()
+    b.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('soul memory assembly is stable between reads', () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-mem-soul-prompt-'))
   const sections = []

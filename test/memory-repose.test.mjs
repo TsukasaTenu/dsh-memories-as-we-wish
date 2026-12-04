@@ -93,7 +93,7 @@ test('回执带理由、remember 末尾附注、时间和 tail 里不显示理�
     assert.match(noReason, new RegExp(`^安放好了：#${s2} · 婚礼约定$`))
 
     const remembered = readView(handle, { seq: s1, span: 1 })
-    assert.ok(remembered.startsWith(`${s1} · 你：他说婚礼那句我会反复拿来测试\n`), '正文必须逐字且附注另起一行')
+    assert.ok(remembered.startsWith(`${s1} · 你：他说婚礼那句我会反复拿来测试 ← 锚点\n`), '正文必须逐字且附注另起一行')
     assert.match(remembered, /〔安放于 \d{4}-\d{2}-\d{2}，理由「只是我们反复拿来测试的」；想拿回来随时说。〕$/)
 
     const topOnly = searchView(handle, { query: '婚礼', limit: 1, tail: 0 })

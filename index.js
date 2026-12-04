@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { appendFileSync, mkdirSync, readFileSync, statfsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { openDb } from './lib/db.js'
 import { answerQuery, buildAndIndexEpisodes, findSessionEntry, indexSessionFile, listSessionEntries } from './lib/pipeline.js'
@@ -1338,6 +1338,7 @@ export function apply(ctx, config = {}) {
     const turn = Number(payload?.turn ?? 0)
     safeJournal(handle, 'turnstop-enter', { sessionId, turn, at: startedAt })
     clearTurn(sessionId)
+    if (sessionId) handle.deleteMeta(`preTurn:${sessionId}`)
     let indexMs = 0
     let pendingMs = 0
     let settleMs = 0
@@ -1420,14 +1421,20 @@ export function apply(ctx, config = {}) {
     touchTurn(sidOf(payload))
     const decision = await next()
     if (decision?.kind !== 'enter') return decision
+    const query = lastUserText(decision.messages) ?? lastUserText(payload?.messages)
+    const sid = sidOf(payload)
+    // 同一轮多步工具循环会多次进 pre-step：按「会话 + 用户文本哈希」幂等，只注入一次。
+    if (query && sid && preStepTurnSeen(handle, sid, query)) return decision
     let out = decision
     try {
-      const query = lastUserText(decision.messages) ?? lastUserText(payload?.messages)
       if (query) {
         indexNow(payload?.agent)
+        let surfaced = []
+        try { surfaced = JSON.parse(handle.getMeta(`surfaced:${sid}`) ?? '[]') } catch { surfaced = [] }
         const r = answerQuery(handle, query, {
           entities: cfg.entities, now: Date.now(), threshold: cfg.gateThreshold,
           limit: cfg.limit,
+          rankOpts: { excludeSimplified: true, excludeMeta: true, excludeSeqs: new Set(surfaced) },
         })
         handle.journal('trigger', {
           query: query.slice(0, 200), triggered: r.triggered, reason: r.reason,
@@ -1446,6 +1453,12 @@ export function apply(ctx, config = {}) {
           }
           log(cfg, 'info', `注入 ${r.block.chars} 字符（score=${r.score}）`)
           out = { ...decision, messages: [...decision.messages, msg] }
+          // 记录本轮已浮现的 start_seq，后续步骤不再重复注入（最多保留 80 个）。
+          if (sid) {
+            const seqs = [...String(r.block.text).matchAll(/#(\d+)/g)].map(m => Number(m[1]))
+            const next = [...new Set([...surfaced, ...seqs])].slice(-80)
+            handle.setMeta(`surfaced:${sid}`, JSON.stringify(next))
+          }
         }
       }
     } catch (error) {
@@ -1521,12 +1534,13 @@ export function apply(ctx, config = {}) {
     }
     const readTool = {
       name: 'memory_remember',
-      description: '我的另一种回忆手段。当我想起一件事情时，这件事情为什么会发生、后面如何了，可能并不能一下子豁然开朗。这时，我就可以用这项能力回忆我想起的那件事之前是怎样的，之后又说了些什么。只要想起记忆的#{编号}，我就能准确地想起每一句话。我也可以通过span来自己控制下文回忆的范围。',
+      description: '我的另一种回忆手段。当我想起一件事情时，这件事情为什么会发生、后面如何了，可能并不能一下子豁然开朗。这时，我就可以用这项能力回忆我想起的那件事之前是怎样的，之后又说了些什么。只要想起记忆的#{编号}，我就能准确地想起每一句话。我也可以通过span来自己控制下文回忆的范围，通过 before 往前多看几句前文（最多 6 条）。',
       parameters: {
         type: 'object',
         properties: {
           seq: { type: 'string', description: '原文位置编号 seq' },
           span: { type: 'string', description: '往后多读几条，默认 1' },
+          before: { type: 'string', description: '往前多看几句前文（0–6，默认 0）' },
         },
         required: ['seq'],
       },
@@ -1600,12 +1614,17 @@ export function apply(ctx, config = {}) {
           section: { type: 'string', description: '`self` 自己 / `other` 对方 / `relation` 我们' },
           content: { type: 'string', description: '整段替换这一块（可选）' },
           append: { type: 'string', description: '在这一块末尾追加一段（可选；与 content 同时给时，先替换再追加）' },
+          old: { type: 'string', description: 'patch：要精确替换的原文，必须在目标块里恰好出现一次' },
+          new: { type: 'string', description: 'patch：替换后的文字；删除原句时传空字符串' },
+          version: { type: 'integer', description: 'rollback：回滚到这一块的历史版本号（soul_history.version）' },
         },
         required: [],
       },
       output: { schema: { type: 'string' }, render: (_a, value) => [{ type: 'text', text: String(value ?? '') }] },
       async execute(args) {
-        return journalToolCall(handle, 'memory_remain', args, () => soulRemainView(handle.db, args), cfg.debugTools)
+        return journalToolCall(handle, 'memory_remain', args,
+          () => soulRemainView(handle.db, args, { journal: (kind, detail) => safeJournal(handle, kind, detail) }),
+          cfg.debugTools)
       },
     }
     toolDefs = [searchTool, readTool, relinkTool, reposeTool, redatingTool, remainTool]
@@ -1657,6 +1676,18 @@ function journalToolCall(handle, name, args, run, debugTools = false) {
     record(false)
     throw error
   }
+}
+
+/** pre-step 幂等：同一会话 + 同一用户文本 10 分钟内只注入一次。 */
+export function preStepTurnSeen(handle, sessionId, query, now = Date.now()) {
+  if (!sessionId || !query) return false
+  const key = `preTurn:${sessionId}`
+  const hash = createHash('sha1').update(String(query)).digest('hex').slice(0, 16)
+  let prev = null
+  try { prev = JSON.parse(handle.getMeta(key) ?? 'null') } catch { prev = null }
+  if (prev?.hash === hash && now - Number(prev.at ?? 0) < 10 * 60 * 1000) return true
+  handle.setMeta(key, JSON.stringify({ hash, at: now }))
+  return false
 }
 
 function lastUserText(messages) {
