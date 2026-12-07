@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDb } from '../lib/db.js'
 import { redatingView } from '../lib/redating.js'
-import { ensureDayMainlines, daySegments, generateDayMainline, DAY_MAINLINE_LIMITS } from '../lib/day-mainline.js'
+import { ensureDayMainlines, daySegments, generateDayMainline, pendingDayMainlines, DAY_MAINLINE_LIMITS } from '../lib/day-mainline.js'
 
 function withDb(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-day-mainline-'))
@@ -164,4 +164,41 @@ test('day mainline limits are elastic with a 120/200 reference ceiling', () => {
   assert.equal(DAY_MAINLINE_LIMITS.MAX_CHARS_MANY, 200)
   assert.equal(DAY_MAINLINE_LIMITS.MANY_SEGMENTS, 300)
   assert.equal(DAY_MAINLINE_LIMITS.MAX_CHUNK_SEGMENTS, 60)
+})
+
+test('aggregate updated_at changes do not trigger day mainline regeneration', async () => {
+  await withDb(async (h) => {
+    seed(h, '2026-11-26', 20, '训练员把求婚说给我听，我答应了', '长'.repeat(260))
+    await ensureDayMainlines(h, fakeLlm(DAY_TEXT), { limit: 3, timeoutMs: 5_000 })
+    const old = h.db.prepare("SELECT * FROM day_mainline WHERE day='2026-11-26'").get()
+    h.db.prepare("UPDATE episode_aggregates SET updated_at = updated_at + 999999 WHERE session_id='s-2026-11-26-20'").run()
+    assert.deepEqual(pendingDayMainlines(h.db, { limit: 5 }), [])
+    const row = h.db.prepare("SELECT * FROM day_mainline WHERE day='2026-11-26'").get()
+    assert.equal(row.input_hash, old.input_hash)
+  })
+})
+
+test('real aggregate content change still triggers day mainline regeneration', async () => {
+  await withDb(async (h) => {
+    seed(h, '2026-11-26', 20, '训练员把求婚说给我听，我答应了', '长'.repeat(260))
+    await ensureDayMainlines(h, fakeLlm(DAY_TEXT), { limit: 3, timeoutMs: 5_000 })
+    h.db.prepare("UPDATE episode_aggregates SET title='训练员改了一个字的标题' WHERE session_id='s-2026-11-26-20'").run()
+    const pending = pendingDayMainlines(h.db, { limit: 5 })
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].day, '2026-11-26')
+  })
+})
+
+test('legacy day input hash with timestamp is upgraded without regeneration', async () => {
+  await withDb(async (h) => {
+    seed(h, '2026-11-26', 20, '训练员把求婚说给我听，我答应了', '长'.repeat(260))
+    const seg = daySegments(h.db, '2026-11-26')[0]
+    const legacy = `2026-11-26|${seg.start_seq}:123456:${seg.agg_title}:${seg.agg_summary}:${seg.agg_quote}:${seg.kind}`
+    h.db.prepare(`INSERT OR REPLACE INTO day_mainline(day,text,status,source,input_hash,prompt_ver,updated_at)
+      VALUES (?,?,?,?,?,?,?)`).run('2026-11-26', DAY_TEXT, 'ok', 'llm', legacy, 2, Date.now())
+    assert.deepEqual(pendingDayMainlines(h.db, { limit: 5 }), [])
+    const row = h.db.prepare("SELECT input_hash FROM day_mainline WHERE day='2026-11-26'").get()
+    assert.equal(row.input_hash.length, 16)
+    assert.notEqual(row.input_hash, legacy)
+  })
 })

@@ -189,7 +189,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 | `extractMaxTokens` | `4000` | 聚合单次输出上限 |
 | `backfillEnabled` | `true` | 常驻回填开关 |
 | `backfillIntervalMs` | `30000` | 回填 tick 间隔 |
-| `backfillBatch` | `5` | 单次最多处理的段数 |
+| `backfillBatch` | `8` | 单次最多处理的段数 |
 | `backfillMinPending` | `60` | 全局积压达到 60 段才启动节流回填（一段≈一轮的近似） |
 | `backfillIdleSessionMs` | `86400000` | 最后一条消息超过 24h 的会话，即使全局不足 60 段也放行 |
 | `backfillStableSegments` | `2` | 每个会话最近 N 段不碰（按 `end_seq`） |

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDb } from '../lib/db.js'
-import { ensureMonthThemes, generateMonthThemes } from '../lib/month-themes.js'
+import { ensureMonthThemes, generateMonthThemes, pendingMonthThemes } from '../lib/month-themes.js'
 
 function withDb(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-month-themes-'))
@@ -55,5 +55,29 @@ test('month themes without anchors degrade to empty, not a fabricated line', asy
     const r = await generateMonthThemes(h.db, fakeLlm('动画比对 · 止损 · 桌宠方案'), '2026-10', { timeoutMs: 5000 })
     assert.equal(r.source, 'fallback')
     assert.equal(r.themes, '')
+  })
+})
+
+test('day_mainline updated_at change does not trigger month theme regeneration', async () => {
+  await withDb(async (h) => {
+    seedDay(h, '2026-10-08', '和训练员比对动画，发现两处差异。')
+    seedDay(h, '2026-10-19', 'MeloTTS 日语方案止损，换回旧方案。')
+    await ensureMonthThemes(h, fakeLlm('动画比对（10-08） · MeloTTS 止损（10-19）'), { limit: 1 })
+    h.db.prepare("UPDATE day_mainline SET updated_at = updated_at + 999999 WHERE day LIKE '2026-10-%'").run()
+    assert.deepEqual(pendingMonthThemes(h.db, { limit: 5 }), [])
+  })
+})
+
+test('legacy month input hash with timestamp is upgraded without regeneration', async () => {
+  await withDb(async (h) => {
+    seedDay(h, '2026-10-08', '和训练员比对动画，发现两处差异。')
+    seedDay(h, '2026-10-19', 'MeloTTS 日语方案止损，换回旧方案。')
+    await ensureMonthThemes(h, fakeLlm('动画比对（10-08） · MeloTTS 止损（10-19）'), { limit: 1 })
+    const rows = h.db.prepare("SELECT day,text,updated_at FROM day_mainline WHERE day LIKE '2026-10-%' ORDER BY day").all()
+    const legacy = `2026-10|${rows.map(r => `${r.day}:${r.updated_at}:${r.text}`).join('|')}`
+    h.db.prepare("UPDATE month_themes SET input_hash=? WHERE month='2026-10'").run(legacy)
+    assert.deepEqual(pendingMonthThemes(h.db, { limit: 5 }), [])
+    const row = h.db.prepare("SELECT input_hash FROM month_themes WHERE month='2026-10'").get()
+    assert.equal(row.input_hash.length, 16)
   })
 })

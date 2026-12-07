@@ -406,10 +406,10 @@ const DEFAULTS = {
   minFreeDiskBytes: 30 * 1024 ** 3,
   /** 低磁盘暂停后的复查间隔 */
   lowDiskPauseMs: 60_000,
-  /** 常驻节流回填：每 30 秒检查一次，每次最多 5 段，速率 12 次/分钟 */
+  /** 常驻节流回填：每 30 秒检查一次，每次最多 8 段，速率 12 次/分钟 */
   backfillEnabled: true,
   backfillIntervalMs: 30_000,
-  backfillBatch: 5,
+  backfillBatch: 8,
   backfillCallsPerMinute: 12,
   /** 只有积压达到此段数才启动节流回填；低于它交给 20 轮触发收尾 */
   backfillMinPending: 60,
@@ -1032,7 +1032,7 @@ export function apply(ctx, config = {}) {
         return
       }
       slowThrottlePhase('backfill-select', selectAt)
-      const limit = Math.max(1, Math.min(Number(cfg.backfillBatch) || 5, rateLeft))
+      const limit = Math.max(1, Math.min(Number(cfg.backfillBatch) || 8, rateLeft))
       sessionId = seg.session_id
       try { sessionMemBefore = process.memoryUsage() } catch { /* ignore */ }
       const aggregateAt = Date.now()
@@ -1331,7 +1331,7 @@ export function apply(ctx, config = {}) {
         await waitDisk(`initial-rebuild ${sid}`)
         return aggregateNow(sid, {
           includeTail: true,
-          maxSegments: Number(cfg.backfillBatch) || 5,
+          maxSegments: Number(cfg.backfillBatch) || 8,
           beforeLlmCall: checkBackfillMemory,
         })
       },
