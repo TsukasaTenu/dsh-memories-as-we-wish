@@ -214,18 +214,17 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 
 聚合失败保留确定性 episodes，只记日志，不阻塞对话。
 
-## 后台采集器（memory-collector）
+## 后台采集（节流器）
 
-常驻采集器注册为 DSH 后台任务。后台任务列表里的名字固定是 `memory-collector`，每一类工作各占一个条目：
+采集器是宿主进程里的一个常驻节流器，不是独立进程：每 30 秒醒一次，看看有没有该补的账，有就做一点，没有就继续睡。它不属于任何会话，也不出现在 DSH 的「后台任务」列表里——那套列表按会话展示，且只接受挂在会话上的任务（原因见「已知限制」）。
 
-- `memory-collector · 聚合回填`
-- `memory-collector · 日主线`
-- `memory-collector · 月摘要`
-- `memory-collector · 事实回填`
-- `memory-collector · 索引优化`
-- `memory-collector · 首次重建`
+它负责五件事：
 
-它们使用 DSH 的默认任务图标（`kind` 固定为 `memory-collector`，不额外指定图标）。只有真正开始干活时才出现，干完就消失；空闲等待、被闸门挡下时不会注册空任务。
+- 聚合回填：给还没概括的历史片段生成标题、摘要、线索
+- 日主线：为每个有记忆的日子写一段第一人称的日记
+- 月摘要：把一个月的日主线再压成几条带日期锚的短句
+- 事实回填：从 `kind` 为 `fact` / `promise` 的片段里抽出长期成立的事实
+- 索引优化：整理 FTS 索引，不调用模型
 
 **什么时候干活**
 
@@ -233,7 +232,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 - 有会话正在跑对话时不动；聚合进行中、日主线/月摘要/事实回填进行中也会互相让开。
 - 聚合回填要等全局积压达到 `backfillMinPending=60` 段；最后一条消息超过 `backfillIdleSessionMs=24h` 且仍有欠账的会话不受这个门槛限制。
 - 每个会话最近 `backfillStableSegments=2` 段、结束不足 `backfillMinAgeMs=10 分钟` 的段不碰，收尾交给 20 轮触发。
-- 内存护栏：`heapUsed > 600MB` 或 `rss > 900MB` 时暂停 60 秒；连续 3 段失败暂停 5 分钟；磁盘剩余 <30GB 暂停。暂停期间不注册任务，恢复后按剩余欠账继续。
+- 内存护栏：`heapUsed > 600MB` 或 `rss > 900MB` 时暂停 60 秒；连续 3 段失败暂停 5 分钟；磁盘剩余 <30GB 暂停。暂停期间不做新的调用，恢复后按剩余欠账继续。
 - 每类工作每次的上限：聚合回填最多 `backfillBatch=8` 段；日主线最多 3 天；月摘要最多 1 个月；事实回填最多 2 段；索引优化最多 1 次 `optimize`（不调用模型）；首次重建按会话串行，每个会话最多 8 段，会话之间间隔 5 秒。
 
 **花多少钱**
@@ -251,7 +250,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 
 **怎么关**
 
-- `backfillEnabled: false`：关闭整个常驻采集器（聚合回填、日主线、月摘要、事实回填、索引优化都不再注册任务）；首次重建也不跑。
+- `backfillEnabled: false`：关闭整个常驻采集器（聚合回填、日主线、月摘要、事实回填、索引优化都不再跑）；首次重建也不跑。
 - `factsBackfillEnabled: false`：只关闭事实回填，其他采集继续。
 - 关闭后已有日主线保留，但不会继续生成新的日主线；`memory_redating` 会停在此前已生成的内容，没有日主线的日子按标题降级显示。
 
@@ -265,6 +264,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 - 覆盖率不会 100%：模型判断「这段没什么可记」的段会停在机械字段（标题=首句截断、cues 较短）
 - 不做压缩/装配；也不提供「整个 episode 原文」这类与 `memory_remember` 重叠的工具
 - LLM title 只用于检索，不直接展示给用户
+- 采集器不出现在 DSH 的「后台任务」列表里：那套注册表只接受挂在会话上的任务（控制器在 per-agent preset 作用域，global 层为空），无主任务会被 `start()` 拒绝；列表本身也按会话头展示。要判断它有没有在干活，看 journal 里的 `backfill-progress`、`day-mainline-done`、`month-themes-done`、`facts-backfill`
 - 记忆是线索触发的，不是自然想起：没被线索命中、也没主动去查，就不会浮现
 
 ## 数据落在哪

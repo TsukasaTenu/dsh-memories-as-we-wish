@@ -9,7 +9,7 @@
  *   - 触发式回忆：尾部注入（≤10，纯原文）。
  */
 import { join } from 'node:path'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { appendFileSync, mkdirSync, readFileSync, statfsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { randomUUID, createHash } from 'node:crypto'
@@ -27,7 +27,7 @@ import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
 import { maybeRepairFts } from './lib/fts-maintenance.js'
-import { collectorJobs, runCollectorJob } from './lib/jobs.js'
+import { runCollectorJob } from './lib/jobs.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -610,28 +610,6 @@ export function apply(ctx, config = {}) {
   const dbPath = resolveDbPath(cfg)
   if (dbPath !== ':memory:') mkdirSync(join(dbPath, '..'), { recursive: true })
   const handle = openDb(dbPath)
-  // 诊断：插件上下文能不能拿到 host 的 jobs 服务——决定 memory-collector 是否出现在后台任务里。
-  // 同时写一行到文件：那一刻数据库可能被另一个宿主占着写锁，journal 失败会把诊断一起吞掉。
-  const loaderTrace = (stage, extra) => {
-    try {
-      const dir = dbPath === ':memory:' ? tmpdir() : join(dbPath, '..')
-      appendFileSync(join(dir, 'collector-loader.log'), `${JSON.stringify({ at: new Date().toISOString(), stage, pid: process.pid, ...extra })}\n`)
-    } catch { /* 诊断失败不影响启动 */ }
-  }
-  loaderTrace('apply', { dbPath })
-  try {
-    const seen = collectorJobs(ctx)
-    loaderTrace('collector', { via: seen.source, hasJobs: seen.hasJobs, hasGet: seen.hasGet })
-    safeJournal(handle, 'collector-loader', {
-      via: seen.source,
-      hasJobs: seen.hasJobs,
-      hasGet: seen.hasGet,
-      pid: process.pid,
-    })
-  } catch (error) {
-    loaderTrace('collector-failed', { error: String(error?.message ?? error) })
-    try { safeJournal(handle, 'collector-loader-failed', { error: String(error?.message ?? error), pid: process.pid }) } catch { /* noop */ }
-  }
   migrate(handle.db, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
   // FTS 膨胀一次性修复：只在 meta 没记录且统计明显异常时触发；失败不阻断启动。
   try {
