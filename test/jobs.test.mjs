@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { runCollectorJob, resetCollectorJobStateForTest } from '../lib/jobs.js'
+import { runCollectorJob, collectorJobs, resetCollectorJobStateForTest } from '../lib/jobs.js'
 import { callExtract, callExtractWithRetry } from '../lib/extract.js'
 
 function fakeContext({ throwStart = false } = {}) {
@@ -110,6 +110,28 @@ test('an already-aborted signal starts no LLM stream and is not retried', async 
   const two = await callExtractWithRetry(llm, { prompt: 'x', signal: controller.signal })
   assert.equal(two.aborted, true)
   assert.equal(streams, 0)
+})
+
+test('finds the jobs service through ctx.get when ctx.jobs is not exposed', async () => {
+  const calls = { starts: 0 }
+  const service = {
+    start(spec) {
+      calls.starts++
+      const handle = { id: 'memory-collector-via-get', updateProgress() {}, append() {} }
+      spec.run(handle)
+      return { id: handle.id }
+    },
+  }
+  const ctx = { get(name) { return name === 'jobs' ? service : undefined } }
+  assert.equal(collectorJobs(ctx).source, 'ctx.get')
+  const out = await runCollectorJob(ctx, 'memory-collector · 日主线', async () => 'ok')
+  assert.equal(out, 'ok')
+  assert.equal(calls.starts, 1)
+})
+
+test('reports no service and falls back when neither ctx.jobs nor ctx.get resolves', async () => {
+  assert.equal(collectorJobs({}).source, 'none')
+  assert.equal(collectorJobs({ get: () => null }).source, 'none')
 })
 
 test('start failure falls back and journals collector-job-unavailable once', async () => {

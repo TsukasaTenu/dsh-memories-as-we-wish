@@ -27,7 +27,7 @@ import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
 import { maybeRepairFts } from './lib/fts-maintenance.js'
-import { runCollectorJob } from './lib/jobs.js'
+import { collectorJobs, runCollectorJob } from './lib/jobs.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -610,6 +610,16 @@ export function apply(ctx, config = {}) {
   const dbPath = resolveDbPath(cfg)
   if (dbPath !== ':memory:') mkdirSync(join(dbPath, '..'), { recursive: true })
   const handle = openDb(dbPath)
+  // 诊断：插件上下文能不能拿到 host 的 jobs 服务——决定 memory-collector 是否出现在后台任务里。
+  try {
+    const seen = collectorJobs(ctx)
+    safeJournal(handle, 'collector-loader', {
+      via: seen.source,
+      hasJobs: typeof ctx?.jobs,
+      hasGet: typeof ctx?.get,
+      pid: process.pid,
+    })
+  } catch { /* 诊断失败不影响启动 */ }
   migrate(handle.db, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
   // FTS 膨胀一次性修复：只在 meta 没记录且统计明显异常时触发；失败不阻断启动。
   try {
