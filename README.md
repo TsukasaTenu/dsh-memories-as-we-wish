@@ -185,7 +185,7 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 | `onebotHintPatterns` | 内置 11 条短语 | 只剥离整行括号包裹且命中短语的 onebot 提示行 |
 | `limit` | `10` | 触发式注入最大条数 |
 | `aggregateCallTimeoutMs` | `90000` | 单次 LLM 调用超时；超时只把该会话标 failed 后跳过，不卡整条初建队列 |
-| `initialRebuildBatchDelayMs` | `2000` | 初建队列每个会话之间的间隔 |
+| `initialRebuildBatchDelayMs` | `5000` | 初建队列每个会话之间的间隔 |
 | `extractMaxTokens` | `4000` | 聚合单次输出上限 |
 | `backfillEnabled` | `true` | 常驻回填开关 |
 | `backfillIntervalMs` | `30000` | 回填 tick 间隔 |
@@ -213,6 +213,49 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 - 护栏：`backfill-progress` 每次记录 remaining/done/attempted/llmCalls/RSS/heap；磁盘 <30GB 暂停；`heapUsed > 600MB` 或 `rss > 900MB` 暂停 60 秒；连续 3 段失败暂停 5 分钟。三类暂停都会写 journal
 
 聚合失败保留确定性 episodes，只记日志，不阻塞对话。
+
+## 后台采集器（memory-collector）
+
+常驻采集器注册为 DSH 后台任务。后台任务列表里的名字固定是 `memory-collector`，每一类工作各占一个条目：
+
+- `memory-collector · 聚合回填`
+- `memory-collector · 日主线`
+- `memory-collector · 月摘要`
+- `memory-collector · 事实回填`
+- `memory-collector · 索引优化`
+- `memory-collector · 首次重建`
+
+它们使用 DSH 的默认任务图标（`kind` 固定为 `memory-collector`，不额外指定图标）。只有真正开始干活时才出现，干完就消失；空闲等待、被闸门挡下时不会注册空任务。
+
+**什么时候干活**
+
+- 常驻 tick 每 30 秒检查一次（`backfillIntervalMs=30000`）。
+- 有会话正在跑对话时不动；聚合进行中、日主线/月摘要/事实回填进行中也会互相让开。
+- 聚合回填要等全局积压达到 `backfillMinPending=60` 段；最后一条消息超过 `backfillIdleSessionMs=24h` 且仍有欠账的会话不受这个门槛限制。
+- 每个会话最近 `backfillStableSegments=2` 段、结束不足 `backfillMinAgeMs=10 分钟` 的段不碰，收尾交给 20 轮触发。
+- 内存护栏：`heapUsed > 600MB` 或 `rss > 900MB` 时暂停 60 秒；连续 3 段失败暂停 5 分钟；磁盘剩余 <30GB 暂停。暂停期间不注册任务，恢复后按剩余欠账继续。
+- 每类工作每次的上限：聚合回填最多 `backfillBatch=8` 段；日主线最多 3 天；月摘要最多 1 个月；事实回填最多 2 段；索引优化最多 1 次 `optimize`（不调用模型）；首次重建按会话串行，每个会话最多 8 段，会话之间间隔 5 秒。
+
+**花多少钱**
+
+没有固定的每 tick 总调用数，取决于当天新增记忆量和校验是否重试：
+
+- 聚合回填：最多 8 段；每段通常 1 次模型调用，校验不通过会带原因重试，最多 3 次（所以理论上是 8×3 次的上限）。
+- 事实回填：最多 2 段，每段 1 次；JSON 解析失败会重试 1 次，最多 2 次。
+- 日主线：最多 3 天，每天至少 1 次；超过 60 段的大日子会先分段做时段概览再合并，调用次数随段数增加。
+- 月摘要：最多 1 个月，通常 1 次，解析/校验失败会重试 1 次。
+- 索引优化：0 次模型调用。
+- 所有模型调用共用 `aggregateCallTimeoutMs=90000` 的 90 秒超时。
+
+一天大致多少调用：按新增 100 段估算，聚合约 100 次（每段一次，重试另计）；日主线按新增天数每天 1–2 次；事实回填只处理 `kind='fact'/'promise'` 的段，每段 1–2 次；月摘要每月 1–2 次。数字取决于当天新增记忆量，不是固定开销。实测参考：事实回填 2 段约 8.7 秒；日主线中位 469ms、最慢 139.5 秒（364 段那种大日子）；聚合每段 6–8 秒。
+
+**怎么关**
+
+- `backfillEnabled: false`：关闭整个常驻采集器（聚合回填、日主线、月摘要、事实回填、索引优化都不再注册任务）；首次重建也不跑。
+- `factsBackfillEnabled: false`：只关闭事实回填，其他采集继续。
+- 关闭后已有日主线保留，但不会继续生成新的日主线；`memory_redating` 会停在此前已生成的内容，没有日主线的日子按标题降级显示。
+
+关闭 DSH 时如果采集器正在跑，可能需要等几秒到 90 秒（等当前模型调用结束），这是「未能安全关闭任务」提示的来源。强关是安全的：写库使用事务 + WAL，未写完的段不会标成已处理，下一轮会重跑。
 
 ## 已知限制
 

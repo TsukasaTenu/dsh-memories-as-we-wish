@@ -27,6 +27,7 @@ import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
 import { maybeRepairFts } from './lib/fts-maintenance.js'
+import { runCollectorJob } from './lib/jobs.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -474,10 +475,12 @@ export async function runInitialRebuildQueue({
   log = () => {},
   delayMs = 0,
   sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+  signal = null,
 }) {
   let done = 0
   let failed = 0
   for (const sid of pending) {
+    if (signal?.aborted) throw new Error('cancelled')
     const position = done + failed + 1
     journal('initial-rebuild-session-started', { sessionId: sid, position, total: pending.length })
     try {
@@ -497,6 +500,7 @@ export async function runInitialRebuildQueue({
         segments: result?.segments ?? 0, episodes: result?.episodes ?? 0,
       })
     } catch (error) {
+      if (signal?.aborted) throw error
       failed++
       setMeta(`initialRebuildFailed:${sid}`, '1')
       const message = String(error?.message ?? error)
@@ -505,7 +509,10 @@ export async function runInitialRebuildQueue({
     }
     journal('initial-rebuild-progress', { done: done + failed, total: pending.length, succeeded: done, failed })
     log('info', `initial-rebuild progress=${done + failed}/${pending.length} succeeded=${done} failed=${failed}`)
-    if (delayMs > 0 && done + failed < pending.length) await sleep(delayMs)
+    if (delayMs > 0 && done + failed < pending.length) {
+      await sleep(delayMs)
+      if (signal?.aborted) throw new Error('cancelled')
+    }
   }
   return { done, failed }
 }
@@ -901,7 +908,7 @@ export function apply(ctx, config = {}) {
     return true
   }
 
-  const aggregateNow = (id, { includeTail = false, maxEndSeq = Infinity, maxSegments = Infinity, beforeLlmCall = null, markDone = true } = {}) => {
+  const aggregateNow = (id, { includeTail = false, maxEndSeq = Infinity, maxSegments = Infinity, beforeLlmCall = null, markDone = true, signal = null } = {}) => {
     if (aggregating.has(id)) return Promise.resolve({ skipped: 'busy', segments: 0, episodes: 0, error: null })
     if (!llmRef) return Promise.resolve({ skipped: 'no-llm', segments: 0, episodes: 0, error: 'no-llm' })
     aggregating.add(id)
@@ -914,7 +921,7 @@ export function apply(ctx, config = {}) {
         // 测试钩子：隔离环境验证“失败降级”用；生产不设该 env
         if (process.env.DSH_V2_AGG_FORCE_FAIL === '1') throw new Error('forced aggregate failure (test)')
         const eps = await buildAndIndexEpisodesLLM(handle, id, {
-          llm: llmRef, includeTail, maxEndSeq, maxSegments, beforeLlmCall,
+          llm: llmRef, includeTail, maxEndSeq, maxSegments, beforeLlmCall, signal,
           callTimeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
           entities: cfg.entities,
         })
@@ -1038,12 +1045,21 @@ export function apply(ctx, config = {}) {
       const aggregateAt = Date.now()
       let result
       try {
-        result = await aggregateNow(seg.session_id, {
-          includeTail: false,
-          maxSegments: limit,
-          beforeLlmCall: checkBackfillMemory,
-          markDone: false,
-        })
+        result = await runCollectorJob(
+          ctx,
+          'memory-collector · 聚合回填',
+          (signal) => aggregateNow(seg.session_id, {
+            includeTail: false,
+            maxSegments: limit,
+            beforeLlmCall: checkBackfillMemory,
+            markDone: false,
+            signal,
+          }),
+          {
+            journal: (kind, detail) => handle.journal(kind, detail),
+            summary: (r) => `${Number(r?.segments ?? 0)} 段`,
+          },
+        )
       } finally {
         slowThrottlePhase('backfill-aggregate', aggregateAt)
       }
@@ -1122,9 +1138,10 @@ export function apply(ctx, config = {}) {
       backfill.timer = setInterval(() => {
         backfillTick().catch((error) => log(cfg, 'warn', `backfill 异常：${String(error?.message ?? error)}`))
         dayMainlineTick()
+          .then(() => monthThemesTick())
           .then(() => factsBackfillTick())
           .then(() => optimizeFtsTick())
-          .catch((error) => log(cfg, 'warn', `day-mainline/facts/fts 异常：${String(error?.message ?? error)}`))
+          .catch((error) => log(cfg, 'warn', `day-mainline/month-themes/facts/fts 异常：${String(error?.message ?? error)}`))
       }, Math.max(5_000, Number(cfg.backfillIntervalMs) || 30_000))
       if (typeof backfill.timer.unref === 'function') backfill.timer.unref()
     }
@@ -1139,31 +1156,56 @@ export function apply(ctx, config = {}) {
     dayMainlineRunning = true
     try {
       const dayAt = Date.now()
-      let r
-      try {
-        r = await ensureDayMainlines(handle, llmRef, {
+      const r = await runCollectorJob(
+        ctx,
+        'memory-collector · 日主线',
+        (signal) => ensureDayMainlines(handle, llmRef, {
           limit: 3,
           timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
           journal: (kind, detail) => handle.journal(kind, detail),
           log: (msg) => log(cfg, 'info', msg),
-        })
-      } finally {
-        slowThrottlePhase('day-mainline', dayAt)
-      }
+          signal,
+        }),
+        {
+          journal: (kind, detail) => handle.journal(kind, detail),
+          summary: (x) => `${Number(x?.done ?? 0)} 天`,
+        },
+      )
+      slowThrottlePhase('day-mainline', dayAt)
       if (r?.total) handle.journal('day-mainline-progress', r)
+    } finally {
+      dayMainlineRunning = false
+    }
+  }
+
+  let monthThemesRunning = false
+  async function monthThemesTick() {
+    if (!cfg.backfillEnabled || !llmRef || monthThemesRunning) return
+    if (backfill.running || dayMainlineRunning || factsBackfillRunning) return
+    if (isAnyTurnActive()) return
+    if (Date.now() < backfill.pauseUntil) return
+    monthThemesRunning = true
+    try {
       const monthAt = Date.now()
-      try {
-        await ensureMonthThemes(handle, llmRef, {
+      const r = await runCollectorJob(
+        ctx,
+        'memory-collector · 月摘要',
+        (signal) => ensureMonthThemes(handle, llmRef, {
           limit: 1,
           timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
           journal: (kind, detail) => handle.journal(kind, detail),
           log: (msg) => log(cfg, 'info', msg),
-        })
-      } finally {
-        slowThrottlePhase('month-themes', monthAt)
-      }
+          signal,
+        }),
+        {
+          journal: (kind, detail) => handle.journal(kind, detail),
+          summary: (x) => `${Number(x?.done ?? 0)} 个月`,
+        },
+      )
+      slowThrottlePhase('month-themes', monthAt)
+      if (r?.done) handle.journal('month-themes-progress', r)
     } finally {
-      dayMainlineRunning = false
+      monthThemesRunning = false
     }
   }
 
@@ -1193,12 +1235,21 @@ export function apply(ctx, config = {}) {
       const at = Date.now()
       let r
       try {
-        r = await factsBackfillPass(handle.db, llmRef, {
-          enabled: true,
-          limit: 2,
-          timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
-          journal: (kind, detail) => handle.journal(kind, detail),
-        })
+        r = await runCollectorJob(
+          ctx,
+          'memory-collector · 事实回填',
+          (signal) => factsBackfillPass(handle.db, llmRef, {
+            enabled: true,
+            limit: 2,
+            timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
+            journal: (kind, detail) => handle.journal(kind, detail),
+            signal,
+          }),
+          {
+            journal: (kind, detail) => handle.journal(kind, detail),
+            summary: (x) => `${Number(x?.processed ?? 0)} 段`,
+          },
+        )
       } finally {
         slowThrottlePhase('facts-backfill', at)
       }
@@ -1290,7 +1341,18 @@ export function apply(ctx, config = {}) {
     ftsOptimizeRunning = true
     const startedAt = Date.now()
     try {
-      const r = handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
+      const r = await runCollectorJob(
+        ctx,
+        'memory-collector · 索引优化',
+        async (signal) => {
+          if (signal?.aborted) throw new Error('cancelled')
+          return handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
+        },
+        {
+          journal: (kind, detail) => handle.journal(kind, detail),
+          summary: (x) => x?.optimized ? '已优化' : '无需优化',
+        },
+      )
       if (r?.optimized) {
         slowThrottlePhase('fts-optimize', startedAt)
         log(cfg, 'info', `FTS optimize: docsize ${r.before.docsize}->${r.after.docsize}, idx ${r.before.idx}->${r.after.idx}`)
@@ -1325,22 +1387,48 @@ export function apply(ctx, config = {}) {
     }
     handle.journal('initial-rebuild-start', { sessions: all.length, pending: pending.length })
     log(cfg, 'info', `initial-rebuild start sessions=${all.length} pending=${pending.length}`)
-    const result = await runInitialRebuildQueue({
-      pending,
-      aggregate: async (sid) => {
-        await waitDisk(`initial-rebuild ${sid}`)
-        return aggregateNow(sid, {
-          includeTail: true,
-          maxSegments: Number(cfg.backfillBatch) || 8,
-          beforeLlmCall: checkBackfillMemory,
+    const result = await runCollectorJob(
+      ctx,
+      'memory-collector · 首次重建',
+      async (signal) => {
+        const sleepAbortable = (ms) => new Promise((resolve, reject) => {
+          if (signal?.aborted) { reject(new Error('cancelled')); return }
+          const timer = setTimeout(() => {
+            signal?.removeEventListener?.('abort', onAbort)
+            resolve()
+          }, ms)
+          const onAbort = () => {
+            clearTimeout(timer)
+            reject(new Error('cancelled'))
+          }
+          signal?.addEventListener?.('abort', onAbort, { once: true })
+        })
+        return runInitialRebuildQueue({
+          pending,
+          aggregate: async (sid) => {
+            if (signal?.aborted) throw new Error('cancelled')
+            await waitDisk(`initial-rebuild ${sid}`)
+            return aggregateNow(sid, {
+              includeTail: true,
+              maxSegments: Number(cfg.backfillBatch) || 8,
+              beforeLlmCall: checkBackfillMemory,
+              signal,
+            })
+          },
+          setMeta: (key, value) => handle.setMeta(key, value),
+          journal: (kind, detail) => handle.journal(kind, detail),
+          log: (level, message) => log(cfg, level, message),
+          delayMs: Number(cfg.initialRebuildBatchDelayMs) || 0,
+          sleep: sleepAbortable,
+          signal,
         })
       },
-      setMeta: (key, value) => handle.setMeta(key, value),
-      journal: (kind, detail) => handle.journal(kind, detail),
-      log: (level, message) => log(cfg, level, message),
-      delayMs: Number(cfg.initialRebuildBatchDelayMs) || 0,
-      sleep: (ms) => new Promise(resolve => setTimeout(resolve, ms)),
-    })
+      {
+        journal: (kind, detail) => handle.journal(kind, detail),
+        summary: (r) => `${Number(r?.done ?? 0)} 会话`,
+      },
+    )
+    if (!result) return
     if (result.paused) {
       handle.journal('initial-rebuild-paused', {
         sessions: all.length, pending: pending.length,
