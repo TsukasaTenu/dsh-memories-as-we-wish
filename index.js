@@ -26,6 +26,7 @@ import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
+import { maybeRepairFts } from './lib/fts-maintenance.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
 
@@ -603,6 +604,13 @@ export function apply(ctx, config = {}) {
   if (dbPath !== ':memory:') mkdirSync(join(dbPath, '..'), { recursive: true })
   const handle = openDb(dbPath)
   migrate(handle.db, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
+  // FTS 膨胀一次性修复：只在 meta 没记录且统计明显异常时触发；失败不阻断启动。
+  try {
+    const repair = maybeRepairFts(handle, dbPath, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
+    if (repair?.repaired) log(cfg, 'info', `FTS 修复完成：${repair.before.bytes} -> ${repair.after.bytes}`)
+  } catch (error) {
+    log(cfg, 'warn', `FTS 修复失败（保留备份）：${String(error?.message ?? error)}`)
+  }
   // 启动时按“首 session 事件”判定子代理，一次性清掉它们的索引。
   // 解析失败按根会话处理（宁可多索引，不误删用户会话）；清理失败不阻断启动。
   const subagentIds = new Set()
@@ -1115,7 +1123,8 @@ export function apply(ctx, config = {}) {
         backfillTick().catch((error) => log(cfg, 'warn', `backfill 异常：${String(error?.message ?? error)}`))
         dayMainlineTick()
           .then(() => factsBackfillTick())
-          .catch((error) => log(cfg, 'warn', `day-mainline/facts 异常：${String(error?.message ?? error)}`))
+          .then(() => optimizeFtsTick())
+          .catch((error) => log(cfg, 'warn', `day-mainline/facts/fts 异常：${String(error?.message ?? error)}`))
       }, Math.max(5_000, Number(cfg.backfillIntervalMs) || 30_000))
       if (typeof backfill.timer.unref === 'function') backfill.timer.unref()
     }
@@ -1272,7 +1281,28 @@ export function apply(ctx, config = {}) {
     return [...ids]
   }
 
-  let initialRebuildStarted = false
+  let ftsOptimizeRunning = false
+  async function optimizeFtsTick() {
+    if (!cfg.backfillEnabled || ftsOptimizeRunning) return
+    if (backfill.running || dayMainlineRunning || factsBackfillRunning) return
+    if (isAnyTurnActive()) return
+    if (Date.now() < backfill.pauseUntil) return
+    ftsOptimizeRunning = true
+    const startedAt = Date.now()
+    try {
+      const r = handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
+      if (r?.optimized) {
+        slowThrottlePhase('fts-optimize', startedAt)
+        log(cfg, 'info', `FTS optimize: docsize ${r.before.docsize}->${r.after.docsize}, idx ${r.before.idx}->${r.after.idx}`)
+      }
+    } catch (error) {
+      safeJournal(handle, 'fts-optimize-failed', { error: String(error?.message ?? error) })
+    } finally {
+      ftsOptimizeRunning = false
+    }
+  }
+
+
   async function initialRebuild() {
     if (initialRebuildStarted) return
     initialRebuildStarted = true
