@@ -153,3 +153,15 @@ test('start failure falls back and journals collector-job-unavailable once', asy
   assert.equal(ran, 2)
   assert.equal(journal.filter(x => x.kind === 'collector-job-unavailable').length, 1)
 })
+
+test('a context whose service access throws still yields a clean "none" instead of throwing', () => {
+  const ctx = {
+    get jobs() { throw new Error('service not available in this scope') },
+    get() { throw new Error('service not available in this scope') },
+  }
+  const found = collectorJobs(ctx)
+  assert.equal(found.source, 'none')
+  assert.equal(found.service, null)
+  assert.equal(found.hasJobs, 'unreadable')
+  assert.equal(found.hasGet, 'function')
+})
