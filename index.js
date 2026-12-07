@@ -21,7 +21,7 @@ import { buildAndIndexEpisodesLLM } from './lib/aggregate.js'
 import { searchView, readView } from './lib/memory-tools.js'
 import { relinkView } from './lib/relink.js'
 import { reposeView } from './lib/repose.js'
-import { redatingView } from './lib/redating.js'
+import { redatingView, redatingBrief } from './lib/redating.js'
 import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
@@ -392,6 +392,8 @@ const DEFAULTS = {
   limit: 10,
   /** 每轮结束增量索引（单次最多读这么多帧） */
   indexOnTurnStop: true,
+  /** 新会话第一轮注入一次紧凑版记忆地图（redatingBrief）；关掉就不注入。 */
+  redatingBrief: true,
   /** P1 结算节奏（规格 §P1：增量每 8 轮、场景每 40 轮 / 告别 / 空闲） */
   settleEvery: 8,
   sceneEvery: 40,
@@ -1566,6 +1568,36 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // 新会话第一轮：注入一次紧凑记忆地图，让她不用先问也能接上之前的日子。
+  // 只认「这个会话在库里一条消息都没有」的新会话；已聊过的（含重启后续接）一律不注入。
+  const REDATING_BRIEF_HEADER = '〔记忆地图〕（这是系统加的，不是对方说的话。不用回应这张地图，看过就好。）'
+  const attachRedatingBrief = (sid, decision) => {
+    try {
+      if (cfg.redatingBrief === false || !sid) return decision
+      if (subagentIds.has(sid)) return decision
+      if (handle.getMeta(`briefed:${sid}`)) return decision
+      const seen = handle.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?').get(sid)
+      if (Number(seen?.n ?? 0) > 0) return decision
+      const text = redatingBrief(handle)
+      if (!text) return decision
+      const msg = {
+        id: randomUUID(), role: 'user',
+        content: [{ type: 'text', text: `${REDATING_BRIEF_HEADER}\n\n${text}` }],
+        source: { kind: 'plugin:dsh-memory', form: 'redating-brief' },
+      }
+      handle.setMeta(`briefed:${sid}`, String(Date.now()))
+      safeJournal(handle, 'redating-brief-injected', { chars: text.length, lines: text.split('\n').length })
+      const msgs = decision.messages ?? []
+      const last = msgs[msgs.length - 1]
+      // 放在对方刚说的那句之前，不让地图挡在问题后面。
+      if (last?.role === 'user') return { ...decision, messages: [...msgs.slice(0, -1), msg, last] }
+      return { ...decision, messages: [...msgs, msg] }
+    } catch (error) {
+      log(cfg, 'warn', `记忆地图注入失败（已忽略）：${String(error?.message ?? error)}`)
+      return decision
+    }
+  }
+
   // 24h 自省提醒：临时末尾 user 消息（不进系统提示、不写索引）。同一轮/一小时只发一次。
   const attachSoulReminder = (decision) => {
     try {
@@ -1598,7 +1630,7 @@ export function apply(ctx, config = {}) {
     const sid = sidOf(payload)
     // 同一轮多步工具循环会多次进 pre-step：按「会话 + 用户文本哈希」幂等，只注入一次。
     if (query && sid && preStepTurnSeen(handle, sid, query)) return decision
-    let out = decision
+    let out = attachRedatingBrief(sid, decision)
     try {
       if (query) {
         indexNow(payload?.agent)
@@ -1625,7 +1657,7 @@ export function apply(ctx, config = {}) {
             source: { kind: 'plugin:dsh-memory', form: 'trigger-block' },
           }
           log(cfg, 'info', `注入 ${r.block.chars} 字符（score=${r.score}）`)
-          out = { ...decision, messages: [...decision.messages, msg] }
+          out = { ...out, messages: [...(out.messages ?? []), msg] }
           // 记录本轮已浮现的 start_seq，后续步骤不再重复注入（最多保留 80 个）。
           if (sid) {
             const seqs = [...String(r.block.text).matchAll(/#(\d+)/g)].map(m => Number(m[1]))

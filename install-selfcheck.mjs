@@ -34,7 +34,7 @@ import os from 'node:os'
 
 const SCRIPT = fileURLToPath(import.meta.url)
 const SOURCE = resolve(dirname(SCRIPT))
-const TOOLING = new Set(['install-selfcheck.mjs', 'ROLLBACK.md', '.gitignore'])
+const TOOLING = new Set(['install-selfcheck.mjs', 'ROLLBACK.md', '.gitignore', '.gitattributes'])
 const isTooling = (f) => TOOLING.has(f) || f.startsWith('test/') || f.startsWith('tools/')
 
 function parseArgs (argv) {
