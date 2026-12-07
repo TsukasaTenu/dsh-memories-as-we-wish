@@ -609,6 +609,11 @@ export function apply(ctx, config = {}) {
   const sessionsRoot = cfg.sessionsRoot || process.env.DSH_V2_SESSIONS || join(resolveHome(), 'sessions')
   const dbPath = resolveDbPath(cfg)
   if (dbPath !== ':memory:') mkdirSync(join(dbPath, '..'), { recursive: true })
+  // 插件被卸载/进程关闭时，正在跑的模型调用要能立刻停下。
+  // 否则那些 fetch 连接会吊住宿主的事件循环：宿主完成了 shutdown 并回了
+  // ack，却因为还有活的 socket 退不出去，桌面更新器等 10 秒后判失败
+  // （"Host did not complete graceful task teardown"）。
+  const shutdownController = new AbortController()
   const handle = openDb(dbPath)
   migrate(handle.db, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
   // FTS 膨胀一次性修复：只在 meta 没记录且统计明显异常时触发；失败不阻断启动。
@@ -1047,13 +1052,13 @@ export function apply(ctx, config = {}) {
       try {
         result = await runCollectorJob(
           ctx,
-          'memory-collector · 聚合回填',
-          (signal) => aggregateNow(seg.session_id, {
+          '聚合回填',
+          () => aggregateNow(seg.session_id, {
             includeTail: false,
             maxSegments: limit,
             beforeLlmCall: checkBackfillMemory,
             markDone: false,
-            signal,
+            signal: shutdownController.signal,
           }),
           {
             journal: (kind, detail) => handle.journal(kind, detail),
@@ -1158,13 +1163,13 @@ export function apply(ctx, config = {}) {
       const dayAt = Date.now()
       const r = await runCollectorJob(
         ctx,
-        'memory-collector · 日主线',
-        (signal) => ensureDayMainlines(handle, llmRef, {
+        '日主线',
+        () => ensureDayMainlines(handle, llmRef, {
           limit: 3,
           timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
           journal: (kind, detail) => handle.journal(kind, detail),
           log: (msg) => log(cfg, 'info', msg),
-          signal,
+          signal: shutdownController.signal,
         }),
         {
           journal: (kind, detail) => handle.journal(kind, detail),
@@ -1189,13 +1194,13 @@ export function apply(ctx, config = {}) {
       const monthAt = Date.now()
       const r = await runCollectorJob(
         ctx,
-        'memory-collector · 月摘要',
-        (signal) => ensureMonthThemes(handle, llmRef, {
+        '月摘要',
+        () => ensureMonthThemes(handle, llmRef, {
           limit: 1,
           timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
           journal: (kind, detail) => handle.journal(kind, detail),
           log: (msg) => log(cfg, 'info', msg),
-          signal,
+          signal: shutdownController.signal,
         }),
         {
           journal: (kind, detail) => handle.journal(kind, detail),
@@ -1237,13 +1242,13 @@ export function apply(ctx, config = {}) {
       try {
         r = await runCollectorJob(
           ctx,
-          'memory-collector · 事实回填',
-          (signal) => factsBackfillPass(handle.db, llmRef, {
+          '事实回填',
+          () => factsBackfillPass(handle.db, llmRef, {
             enabled: true,
             limit: 2,
             timeoutMs: Number(cfg.aggregateCallTimeoutMs) || 90_000,
             journal: (kind, detail) => handle.journal(kind, detail),
-            signal,
+            signal: shutdownController.signal,
           }),
           {
             journal: (kind, detail) => handle.journal(kind, detail),
@@ -1343,9 +1348,9 @@ export function apply(ctx, config = {}) {
     try {
       const r = await runCollectorJob(
         ctx,
-        'memory-collector · 索引优化',
-        async (signal) => {
-          if (signal?.aborted) throw new Error('cancelled')
+        '索引优化',
+        async () => {
+          if (shutdownController.signal.aborted) throw new Error('cancelled')
           return handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
         },
         {
@@ -1389,8 +1394,9 @@ export function apply(ctx, config = {}) {
     log(cfg, 'info', `initial-rebuild start sessions=${all.length} pending=${pending.length}`)
     const result = await runCollectorJob(
       ctx,
-      'memory-collector · 首次重建',
-      async (signal) => {
+      '首次重建',
+      async () => {
+        const signal = shutdownController.signal
         const sleepAbortable = (ms) => new Promise((resolve, reject) => {
           if (signal?.aborted) { reject(new Error('cancelled')); return }
           const timer = setTimeout(() => {
@@ -1645,6 +1651,10 @@ export function apply(ctx, config = {}) {
       if (agent) activeAgents.delete(agent)
     })
     ctx.on('dispose', () => {
+      // 先掐掉在飞的模型调用，再清定时器：宿主 shutdown 只等 10 秒，
+      // 留一个活着的 fetch 就会让进程退不出去。
+      try { shutdownController.abort(new Error('plugin disposed')) } catch { /* noop */ }
+      try { if (backfill.timer) clearInterval(backfill.timer) } catch { /* noop */ }
       for (const id of settling) handle.journal('settle-abandoned', { sessionId: id })
     })
   } catch (error) {
