@@ -191,7 +191,7 @@ export async function scanInBatches(entries, processEntry, {
  */
 export function migrateAggRetries(handle, { now = Date.now() } = {}) {
   const rows = handle.db.prepare(
-    "SELECT key, value FROM meta WHERE key LIKE 'aggSkipped:%' AND value != 'no-episodes'"
+    "SELECT key, value FROM meta WHERE key LIKE 'aggSkipped:%' AND value NOT IN ('no-episodes', 'no-value')"
   ).all()
   let count = 0
   const reasons = {}
@@ -228,6 +228,11 @@ export function countPendingSegments(db) {
           SELECT 1 FROM meta m
           WHERE m.key = 'aggSkipped:' || e.session_id || ':' || e.start_seq || ':' || e.end_seq
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM meta m
+          WHERE m.key = 'aggRetryAt:' || e.session_id || ':' || e.start_seq || ':' || e.end_seq
+            AND m.value LIKE '%"parked":true%'
+        )
     `).get().n)
   } catch { return 0 }
 }
@@ -246,6 +251,11 @@ export function countPendingSegmentsIn(db, sessionId) {
         AND NOT EXISTS (
           SELECT 1 FROM meta m
           WHERE m.key = 'aggSkipped:' || e.session_id || ':' || e.start_seq || ':' || e.end_seq
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM meta m
+          WHERE m.key = 'aggRetryAt:' || e.session_id || ':' || e.start_seq || ':' || e.end_seq
+            AND m.value LIKE '%"parked":true%'
         )
     `).get(sessionId).n)
   } catch { return 0 }
@@ -624,6 +634,14 @@ export function apply(ctx, config = {}) {
     if (repair?.repaired) log(cfg, 'info', `FTS 修复完成：${repair.before.bytes} -> ${repair.after.bytes}`)
   } catch (error) {
     log(cfg, 'warn', `FTS 修复失败（保留备份）：${String(error?.message ?? error)}`)
+  }
+  // 修复过一次不代表空页已经还回磁盘（早期版本只重建不 VACUUM），而且归档库会继续积累空页。
+  // 启动时做一次便宜的 freelist 检查；低于阈值不 VACUUM，几乎零成本。
+  try {
+    const vacuum = vacuumIfNeeded(handle.db, dbPath, { journal: (kind, detail) => safeJournal(handle, kind, detail) })
+    if (vacuum?.vacuumed) log(cfg, 'info', `启动 VACUUM：${vacuum.before.bytes} -> ${vacuum.after.bytes}`)
+  } catch (error) {
+    log(cfg, 'warn', `启动 VACUUM 跳过：${String(error?.message ?? error)}`)
   }
   // 启动时按“首 session 事件”判定子代理，一次性清掉它们的索引。
   // 解析失败按根会话处理（宁可多索引，不误删用户会话）；清理失败不阻断启动。
@@ -1342,12 +1360,21 @@ export function apply(ctx, config = {}) {
   let ftsOptimizeRunning = false
   async function optimizeFtsTick() {
     if (!cfg.backfillEnabled || ftsOptimizeRunning) return
-    if (backfill.running || dayMainlineRunning || factsBackfillRunning) return
     if (isAnyTurnActive()) return
     if (Date.now() < backfill.pauseUntil) return
     ftsOptimizeRunning = true
     const startedAt = Date.now()
     try {
+      // 回填可能连续跑几天；空间回收不能排在它后面一直等，否则 freelist 只涨不落。
+      // 先做一次便宜的 freelist 检查（两条 PRAGMA），需要时才 VACUUM。
+      if (backfill.running || dayMainlineRunning || factsBackfillRunning) {
+        const vacuum = vacuumIfNeeded(handle.db, dbPath, { journal: (kind, detail) => handle.journal(kind, detail) })
+        if (vacuum?.vacuumed) {
+          slowThrottlePhase('fts-vacuum', startedAt)
+          log(cfg, 'info', `VACUUM（回填期）：${Math.round(vacuum.before.bytes / 1_048_576)}MB -> ${Math.round(vacuum.after.bytes / 1_048_576)}MB (${vacuum.ms}ms)`)
+        }
+        return
+      }
       const r = await runCollectorJob(
         ctx,
         '索引优化',

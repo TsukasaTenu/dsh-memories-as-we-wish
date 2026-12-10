@@ -9,7 +9,7 @@ import { backupDatabase, fileStats, ftsStats, optimizeFtsTables, pruneBackups, r
 function parseArgs(argv) {
   const out = {
     db: join(homedir(), '.dsh', 'dsh-memories-as-we-wish', 'index.sqlite'),
-    dryRun: false, vacuum: true, resetFactRetries: false, stats: false,
+    dryRun: false, vacuum: true, resetFactRetries: false, resetRetries: false, stats: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -18,6 +18,7 @@ function parseArgs(argv) {
     else if (a === '--vacuum') out.vacuum = true
     else if (a === '--no-vacuum') out.vacuum = false
     else if (a === '--reset-fact-retries') out.resetFactRetries = true
+    else if (a === '--reset-retries') out.resetRetries = true
     else if (a === '--stats') out.stats = true
     else if (a === '--help' || a === '-h') out.help = true
     else throw new Error(`unknown argument: ${a}`)
@@ -53,7 +54,7 @@ function smoke(db) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (args.help) {
-    console.log('usage: node tools/repair-index.mjs [--db <path>] [--dry-run] [--no-vacuum] [--reset-fact-retries] [--stats]')
+    console.log('usage: node tools/repair-index.mjs [--db <path>] [--dry-run] [--no-vacuum] [--reset-fact-retries] [--reset-retries] [--stats]')
     return 0
   }
   if (args.dryRun || args.stats) {
@@ -64,6 +65,10 @@ async function main() {
       const parked = Number(db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'factRetryAt:%' AND value LIKE '%\"parked\":true%'").get()?.n ?? 0)
       const cooling = Number(db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'factRetryAt:%' AND value NOT LIKE '%\"parked\":true%'").get()?.n ?? 0)
       console.log(`fact retries: cooling=${cooling} parked=${parked}`)
+      for (const [label, like] of [['aggregate', 'aggRetryAt:%'], ['day', 'dayRetryAt:%'], ['month', 'monthRetryAt:%']]) {
+        const n = Number(db.prepare('SELECT COUNT(*) AS n FROM meta WHERE key LIKE ?').get(like)?.n ?? 0)
+        console.log(`${label} retries: ${n}`)
+      }
     } finally { db.close() }
     console.log(args.dryRun ? 'dry-run: no writes' : 'stats: no writes')
     return 0
@@ -80,6 +85,14 @@ async function main() {
       const cooling = db.prepare("DELETE FROM meta WHERE key LIKE 'factRetryAt:%'").run().changes
       db.prepare("DELETE FROM meta WHERE key IN ('facts:cooldownUntil', 'facts:failStreak')").run()
       console.log(`reset fact retries: ${cooling} segments`)
+    }
+    if (args.resetRetries) {
+      const counts = {}
+      for (const [label, like] of [['aggregate', 'aggRetryAt:%'], ['day', 'dayRetryAt:%'], ['month', 'monthRetryAt:%'], ['fact', 'factRetryAt:%']]) {
+        counts[label] = db.prepare('DELETE FROM meta WHERE key LIKE ?').run(like).changes
+      }
+      db.prepare("DELETE FROM meta WHERE key IN ('facts:cooldownUntil', 'facts:failStreak')").run()
+      console.log(`reset retries: ${JSON.stringify(counts)}`)
     }
     backup = backupDatabase(db, args.db, { journal: (kind, detail) => handle.journal(kind, detail) })
     console.log(`backup: ${backup}`)

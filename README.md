@@ -256,14 +256,18 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 
 **失败重试与封存**
 
-- 聚合：失败写 `aggRetryAt:…`，退避 10 分钟 → 30 分钟 → 2 小时 → 2 小时封顶；未到期的段不会被选中。
+- 聚合：失败写 `aggRetryAt:…`，退避 10 分钟 → 30 分钟 → 2 小时 → 2 小时封顶；第 5 次失败后标记 `parked`，不再自动重试。
 - 事实回填：失败的段写 `factRetryAt:…`，退避 10 分钟 → 30 分钟 → 2 小时 → 6 小时；第 5 次失败后标记 `parked`，**不再自动重试**——一段坏数据不该每轮都烧一次钱。
+- 日主线 / 月摘要：失败写 `dayRetryAt:<day>` / `monthRetryAt:<month>`，同样的 10m → 30m → 2h → 6h；第 5 次封存。封存只在输入（当天的聚合、当月的日主线）真的变了之后自动解封，同一份材料不会一遍遍重算。
+- 回填期门禁：某一天/某个月还有「没聚合、也没被规则跳过」的段时，日主线和月摘要先跳过它们，等段落地后只算一次——否则每回填 8 段，同一天就会重算一遍（聚合一变，日 hash 变，月 hash 再变）。
 - 冷却中/已封存的段不算「可处理的积压」，采集器会安静下来；连续失败 6 次会把事实回填整体暂停 30 分钟（journal `facts-backfill-cooldown-set`）。
-- 查看与恢复：`node tools/repair-index.mjs --stats` 会打印 `cooling=` / `parked=`；`--reset-fact-retries` 清掉退避与封存，让这些段重新排队。
+- 查看与恢复：`node tools/repair-index.mjs --stats` 会打印 `cooling=` / `parked=`；`--reset-fact-retries` 清掉事实退避与封存，`--reset-retries` 清掉全部（聚合/日/月/事实），让这些段重新排队。
 
 **空间回收**
 
-- 删除行只会把页放进 freelist，不会缩小数据库文件。自动修复 FTS 之后、以及常驻的索引优化里（`freelist ≥ 2000 页` 或空闲页占比 ≥ 15% 时）会执行 `VACUUM` 并 `wal_checkpoint(TRUNCATE)`，journal 记 `vacuum-start` / `vacuum-done`（含回收字节数）。
+- 删除行只会把页放进 freelist，不会缩小数据库文件。启动时、自动修复 FTS 之后、以及常驻的索引优化里（`freelist ≥ 2000 页` 或空闲页占比 ≥ 15% 时）会执行 `VACUUM` 并 `wal_checkpoint(TRUNCATE)`，journal 记 `vacuum-start` / `vacuum-done`（含回收字节数）。启动检查很便宜（两条 PRAGMA），不需要回收时不做。
+- 回填跑起来可能连续几天不停；空间回收不排在它后面等——回填期也会先做 freelist 检查，需要就 VACUUM，不会一直饿死。
+- `messages_fts` 早期是 external-content 表但 `messages` 没有 tokens 列，覆盖写入清不掉旧倒排。打开旧库时会一次性重建为普通 FTS5 表（journal `messages-fts-rebuilt`），之后覆盖写入与删除都是干净的。
 - 修复前的备份是 `index.sqlite.bak-fts-<时间>`；只保留最近 2 份、7 天内的，其余自动删除（journal `backup-pruned`）。也可以手动跑 `node tools/repair-index.mjs [--db <path>]` 做一次完整修复（备份 → 重建两张 FTS → optimize → VACUUM → 冒烟）。
 
 **怎么关**
