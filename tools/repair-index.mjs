@@ -4,16 +4,21 @@ import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { openDb, tokenString } from '../lib/db.js'
-import { backupDatabase, ftsStats, optimizeFtsTables, rebuildFts } from '../lib/fts-maintenance.js'
+import { backupDatabase, fileStats, ftsStats, optimizeFtsTables, pruneBackups, rebuildFts } from '../lib/fts-maintenance.js'
 
 function parseArgs(argv) {
-  const out = { db: join(homedir(), '.dsh', 'dsh-memories-as-we-wish', 'index.sqlite'), dryRun: false, vacuum: true }
+  const out = {
+    db: join(homedir(), '.dsh', 'dsh-memories-as-we-wish', 'index.sqlite'),
+    dryRun: false, vacuum: true, resetFactRetries: false, stats: false,
+  }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--db') out.db = argv[++i]
     else if (a === '--dry-run') out.dryRun = true
     else if (a === '--vacuum') out.vacuum = true
     else if (a === '--no-vacuum') out.vacuum = false
+    else if (a === '--reset-fact-retries') out.resetFactRetries = true
+    else if (a === '--stats') out.stats = true
     else if (a === '--help' || a === '-h') out.help = true
     else throw new Error(`unknown argument: ${a}`)
   }
@@ -22,6 +27,10 @@ function parseArgs(argv) {
 
 function printStats(label, s) {
   console.log(`${label}: bytes=${s.bytes} episodes=${s.episodes} docsize=${s.docsize} idx=${s.idx} docsize2=${s.docsize2} idx2=${s.idx2}`)
+}
+
+function printFiles(label, s) {
+  console.log(`${label}: bytes=${s.bytes} pages=${s.pages} freelist=${s.freelist} freeRatio=${(s.freeRatio * 100).toFixed(1)}% reclaimable=${s.reclaimableBytes}`)
 }
 
 function smoke(db) {
@@ -44,13 +53,19 @@ function smoke(db) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (args.help) {
-    console.log('usage: node tools/repair-index.mjs [--db <path>] [--dry-run] [--no-vacuum]')
+    console.log('usage: node tools/repair-index.mjs [--db <path>] [--dry-run] [--no-vacuum] [--reset-fact-retries] [--stats]')
     return 0
   }
-  if (args.dryRun) {
+  if (args.dryRun || args.stats) {
     const db = new DatabaseSync(args.db, { readOnly: true })
-    try { printStats('before', ftsStats(db, args.db)) } finally { db.close() }
-    console.log('dry-run: no writes')
+    try {
+      printStats('before', ftsStats(db, args.db))
+      printFiles('files ', fileStats(db, args.db))
+      const parked = Number(db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'factRetryAt:%' AND value LIKE '%\"parked\":true%'").get()?.n ?? 0)
+      const cooling = Number(db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'factRetryAt:%' AND value NOT LIKE '%\"parked\":true%'").get()?.n ?? 0)
+      console.log(`fact retries: cooling=${cooling} parked=${parked}`)
+    } finally { db.close() }
+    console.log(args.dryRun ? 'dry-run: no writes' : 'stats: no writes')
     return 0
   }
 
@@ -60,6 +75,12 @@ async function main() {
   try {
     const before = ftsStats(db, args.db)
     printStats('before', before)
+    printFiles('files ', fileStats(db, args.db))
+    if (args.resetFactRetries) {
+      const cooling = db.prepare("DELETE FROM meta WHERE key LIKE 'factRetryAt:%'").run().changes
+      db.prepare("DELETE FROM meta WHERE key IN ('facts:cooldownUntil', 'facts:failStreak')").run()
+      console.log(`reset fact retries: ${cooling} segments`)
+    }
     backup = backupDatabase(db, args.db, { journal: (kind, detail) => handle.journal(kind, detail) })
     console.log(`backup: ${backup}`)
     const rebuilt = rebuildFts(db)
@@ -70,8 +91,10 @@ async function main() {
     const t0 = Date.now()
     if (args.vacuum) db.exec('VACUUM')
     const vacuumMs = Date.now() - t0
+    pruneBackups(args.db, { journal: (kind, detail) => handle.journal(kind, detail) })
     const after = ftsStats(db, args.db)
     printStats('after ', after)
+    printFiles('files ', fileStats(db, args.db))
     console.log(`vacuumMs: ${vacuumMs}`)
     const smokeResults = smoke(db)
     for (const r of smokeResults) console.log(`smoke #${r.id}: ${r.hit ? 'HIT' : 'MISS'}${r.error ? ` error=${r.error}` : ''}`)

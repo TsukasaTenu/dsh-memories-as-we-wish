@@ -4,7 +4,7 @@ import { openDb } from '../lib/db.js'
 import {
   FACT_STATEMENT_MAX, factSegments, findQuoteSeq, insertFact, migrateFactsV2,
   normalizeFact, parseFactsResponse, recognizeFacts, extractAllFacts,
-  factsBackfillPass, factBacklog,
+  factsBackfillPass, factBacklog, factRetryKey, factRetryState,
 } from '../lib/facts.js'
 import { applyScene } from '../lib/extract.js'
 import { migrate } from '../lib/store.js'
@@ -245,7 +245,7 @@ test('factsBackfillPass processes at most limit and journals facts-backfill, the
   assert.equal(idle.skipped, 'idle')
   assert.equal(llm.calls, 2)
   assert.ok(events.some(([kind]) => kind === 'facts-backfill-idle'))
-  assert.deepEqual(factBacklog(handle.db), { total: 2, unseen: 0 })
+  assert.deepEqual(factBacklog(handle.db), { total: 2, unseen: 0, cooling: 0, parked: 0 })
 }))
 
 test('promise segments are included in factSegments and factsBackfillPass', async () => await withDb(async (handle) => {
@@ -300,5 +300,58 @@ test('applyScene counts facts and locates missing source_seq from quote', async 
   assert.equal(again.facts, 1)
   assert.equal(again.factNoop, 1)
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM facts').get().n, 1)
+}))
+
+test('a failing fact segment backs off instead of being retried every tick', async () => await withDb(async (handle) => {
+  seedOne(handle)
+  const llm = fakeLlm(['not json'])
+  const t0 = 1_700_000_000_000
+  const r1 = await factsBackfillPass(handle.db, llm, { limit: 2, now: t0, journal: () => {} })
+  assert.equal(r1.failed, 1)
+  assert.equal(llm.calls, 2) // 第一次 + JSON 修复重试
+  const state = factRetryState(handle.db, factRetryKey('s1', 650017544, 650017544))
+  assert.equal(state.attempts, 1)
+  assert.ok(state.nextAt > t0, 'should schedule a future retry')
+  const r2 = await factsBackfillPass(handle.db, llm, { limit: 2, now: t0 + 1_000, journal: () => {} })
+  assert.equal(r2.skipped, 'idle')
+  assert.equal(llm.calls, 2, 'cooling segment must not be retried')
+}))
+
+test('a segment that keeps failing is parked after five attempts', async () => await withDb(async (handle) => {
+  seedOne(handle)
+  const llm = fakeLlm(['not json'])
+  let now = 1_700_000_000_000
+  for (let i = 0; i < 5; i++) {
+    await factsBackfillPass(handle.db, llm, { limit: 2, now, journal: () => {} })
+    now += 24 * 3_600_000
+  }
+  const state = factRetryState(handle.db, factRetryKey('s1', 650017544, 650017544))
+  assert.equal(state.parked, true)
+  assert.equal(state.attempts, 5)
+  const backlog = factBacklog(handle.db, { now })
+  assert.equal(backlog.unseen, 0)
+  assert.equal(backlog.parked, 1)
+  const before = llm.calls
+  const r = await factsBackfillPass(handle.db, llm, { limit: 2, now, journal: () => {} })
+  assert.equal(r.skipped, 'idle')
+  assert.equal(llm.calls, before, 'parked segment must never be retried automatically')
+}))
+
+test('six consecutive failures pause facts backfill for a cooldown', async () => await withDb(async (handle) => {
+  seedTwoFactSegments(handle)
+  const llm = fakeLlm(['not json'])
+  let now = 1_700_000_000_000
+  for (let i = 0; i < 3; i++) {
+    await factsBackfillPass(handle.db, llm, { limit: 2, now, journal: () => {} })
+    if (i < 2) now += 24 * 3_600_000
+  }
+  const until = Number(handle.db.prepare("SELECT value FROM meta WHERE key = 'facts:cooldownUntil'").get()?.value ?? 0)
+  assert.ok(until > now, 'cooldown should be set')
+  const events = []
+  const before = llm.calls
+  const r = await factsBackfillPass(handle.db, llm, { limit: 2, now, journal: (k) => events.push(k) })
+  assert.equal(r.skipped, 'cooldown')
+  assert.ok(events.includes('facts-backfill-cooldown'))
+  assert.equal(llm.calls, before, 'cooldown must not call the model')
 }))
 

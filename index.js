@@ -26,7 +26,7 @@ import { ensureDayMainlines } from './lib/day-mainline.js'
 import { ensureMonthThemes } from './lib/month-themes.js'
 import { renderSoul, soulRemainView, soulReminderText, SOUL_TOOL_DESCRIPTION } from './lib/soul-memory.js'
 import { recognizeFacts, FACTS_TOOL_DESCRIPTION, factsBackfillPass, factBacklog } from './lib/facts.js'
-import { maybeRepairFts } from './lib/fts-maintenance.js'
+import { maybeRepairFts, vacuumIfNeeded } from './lib/fts-maintenance.js'
 import { runCollectorJob } from './lib/jobs.js'
 import { migrate, getProfile } from './lib/store.js'
 import { applyEpisode, applyScene, buildIncrementalPrompt, buildScenePrompt, callExtractWithRetry, parseJsonLoose } from './lib/extract.js'
@@ -1232,7 +1232,7 @@ export function apply(ctx, config = {}) {
     if (!backlog.unseen) {
       if (!factsBackfillIdleNotified) {
         factsBackfillIdleNotified = true
-        handle.journal('facts-backfill-idle', { candidates: backlog.total, unseen: 0 })
+        handle.journal('facts-backfill-idle', { candidates: backlog.total, unseen: 0, cooling: backlog.cooling, parked: backlog.parked })
       }
       return
     }
@@ -1353,16 +1353,24 @@ export function apply(ctx, config = {}) {
         '索引优化',
         async () => {
           if (shutdownController.signal.aborted) throw new Error('cancelled')
-          return handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
+          const optimized = await handle.optimizeFts({ minIntervalMs: 6 * 60 * 60 * 1000 })
+          // 删掉的行只进 freelist；不 VACUUM 的话磁盘永远不还。
+          const vacuum = vacuumIfNeeded(handle.db, dbPath, { journal: (kind, detail) => handle.journal(kind, detail) })
+          return { ...optimized, vacuum }
         },
         {
           journal: (kind, detail) => handle.journal(kind, detail),
-          summary: (x) => x?.optimized ? '已优化' : '无需优化',
+          summary: (x) => x?.vacuum?.vacuumed
+            ? `已优化 · 回收 ${Math.round(Number(x.vacuum.savedBytes ?? 0) / 1_048_576)}MB`
+            : (x?.optimized ? '已优化' : '无需优化'),
         },
       )
       if (r?.optimized) {
         slowThrottlePhase('fts-optimize', startedAt)
         log(cfg, 'info', `FTS optimize: docsize ${r.before.docsize}->${r.after.docsize}, idx ${r.before.idx}->${r.after.idx}`)
+      }
+      if (r?.vacuum?.vacuumed) {
+        log(cfg, 'info', `VACUUM: ${Math.round(r.vacuum.before.bytes / 1_048_576)}MB -> ${Math.round(r.vacuum.after.bytes / 1_048_576)}MB (${r.vacuum.ms}ms)`)
       }
     } catch (error) {
       safeJournal(handle, 'fts-optimize-failed', { error: String(error?.message ?? error) })

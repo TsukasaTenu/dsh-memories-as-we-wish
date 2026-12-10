@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDb } from '../lib/db.js'
-import { ftsStats, maybeRepairFts, optimizeFtsTables } from '../lib/fts-maintenance.js'
+import { ftsStats, maybeRepairFts, optimizeFtsTables, fileStats, vacuumIfNeeded } from '../lib/fts-maintenance.js'
 
 function tmpDb() {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-fts-'))
@@ -95,5 +95,49 @@ test('optimize merges FTS segments', () => {
     optimizeFtsTables(h.db)
     const after = Number(h.db.prepare('SELECT COUNT(*) AS n FROM episodes_fts_idx').get().n)
     assert.ok(after < before, `idx did not drop: ${before} -> ${after}`)
+  } finally { h.close(); cleanup() }
+})
+
+test('vacuum reclaims free pages left by deleted rows', () => {
+  const { path, cleanup } = tmpDb()
+  const h = openDb(path)
+  try {
+    const rows = []
+    for (let i = 0; i < 400; i++) rows.push(ep(i * 2 + 1, `word${i} ${'x'.repeat(400)}`))
+    h.indexEpisodes('s1', rows)
+    // 软删：只留一段，其余全删（走 FTS delete 命令，页进 freelist）
+    h.indexEpisodes('s1', [rows[0]])
+    const dirty = fileStats(h.db, path)
+    assert.ok(dirty.freelist > 0, `expected freelist > 0, got ${dirty.freelist}`)
+    const result = vacuumIfNeeded(h.db, path, { journal: () => {}, force: true })
+    assert.equal(result.vacuumed, true)
+    const clean = fileStats(h.db, path)
+    assert.equal(clean.freelist, 0)
+    assert.ok(clean.pages < dirty.pages, `pages did not drop: ${dirty.pages} -> ${clean.pages}`)
+    assert.ok(result.savedBytes >= 0)
+  } finally { h.close(); cleanup() }
+})
+
+test('vacuum is skipped when free pages are low', () => {
+  const { path, cleanup } = tmpDb()
+  const h = openDb(path)
+  try {
+    h.indexEpisodes('s1', [ep(1, 'alpha')])
+    const r = vacuumIfNeeded(h.db, path, { journal: () => {} })
+    assert.equal(r.skipped, 'not-needed')
+  } finally { h.close(); cleanup() }
+})
+
+test('repair leaves no freelist behind', () => {
+  const { path, cleanup } = tmpDb()
+  const h = openDb(path)
+  try {
+    h.indexEpisodes('s1', [ep(1, 'alpha'), ep(3, 'beta')])
+    const ins = h.db.prepare('INSERT INTO episodes_fts(rowid, tokens) VALUES (?,?)')
+    for (let i = 0; i < 100; i++) ins.run(10_000 + i, `ghost${i}`)
+    const result = maybeRepairFts(h, path, { journal: () => {} })
+    assert.equal(result.repaired, true)
+    assert.equal(result.vacuum?.vacuumed, true)
+    assert.equal(fileStats(h.db, path).freelist, 0)
   } finally { h.close(); cleanup() }
 })

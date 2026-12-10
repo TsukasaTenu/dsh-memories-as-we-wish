@@ -254,6 +254,18 @@ node .\install-selfcheck.mjs --profile <name> --dsh-home <DSH_HOME>
 
 一天大致多少调用：按新增 100 段估算，聚合约 100 次（每段一次，重试另计）；日主线按新增天数每天 1–2 次；事实回填只处理 `kind='fact'/'promise'` 的段，每段 1–2 次；月摘要每月 1–2 次。数字取决于当天新增记忆量，不是固定开销。实测参考：事实回填 2 段约 8.7 秒；日主线中位 469ms、最慢 139.5 秒（364 段那种大日子）；聚合每段 6–8 秒。
 
+**失败重试与封存**
+
+- 聚合：失败写 `aggRetryAt:…`，退避 10 分钟 → 30 分钟 → 2 小时 → 2 小时封顶；未到期的段不会被选中。
+- 事实回填：失败的段写 `factRetryAt:…`，退避 10 分钟 → 30 分钟 → 2 小时 → 6 小时；第 5 次失败后标记 `parked`，**不再自动重试**——一段坏数据不该每轮都烧一次钱。
+- 冷却中/已封存的段不算「可处理的积压」，采集器会安静下来；连续失败 6 次会把事实回填整体暂停 30 分钟（journal `facts-backfill-cooldown-set`）。
+- 查看与恢复：`node tools/repair-index.mjs --stats` 会打印 `cooling=` / `parked=`；`--reset-fact-retries` 清掉退避与封存，让这些段重新排队。
+
+**空间回收**
+
+- 删除行只会把页放进 freelist，不会缩小数据库文件。自动修复 FTS 之后、以及常驻的索引优化里（`freelist ≥ 2000 页` 或空闲页占比 ≥ 15% 时）会执行 `VACUUM` 并 `wal_checkpoint(TRUNCATE)`，journal 记 `vacuum-start` / `vacuum-done`（含回收字节数）。
+- 修复前的备份是 `index.sqlite.bak-fts-<时间>`；只保留最近 2 份、7 天内的，其余自动删除（journal `backup-pruned`）。也可以手动跑 `node tools/repair-index.mjs [--db <path>]` 做一次完整修复（备份 → 重建两张 FTS → optimize → VACUUM → 冒烟）。
+
 **怎么关**
 
 - `backfillEnabled: false`：关闭整个常驻采集器（聚合回填、日主线、月摘要、事实回填、索引优化都不再跑）；首次重建也不跑。
